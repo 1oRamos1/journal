@@ -154,6 +154,7 @@ function renderSidebar() {
     .join("");
 
   $$(".nav-item").forEach((b) => b.classList.toggle("active", route === "#/" + b.dataset.view));
+  $('.nav-item[data-action="settings"]').classList.toggle("has-dot", backupDue());
 }
 
 $("#search").addEventListener("input", renderSidebar);
@@ -199,6 +200,13 @@ function renderHome() {
           ? ""
           : `<div class="card notice">🔑 כדי לשוחח עם המלווה צריך להגדיר פעם אחת מפתח API של Anthropic.
              <button class="btn btn-sm btn-primary" data-action="settings">הגדרת מפתח</button></div>`
+      }
+      ${
+        backupDue()
+          ? `<div class="card notice">💾 ${localStorage.getItem("lastBackupAt") ? `עברו יותר מ-${BACKUP_EVERY_DAYS} ימים מהגיבוי האחרון.` : "עוד לא שמרת גיבוי של היומן."}
+             <span class="notice-actions"><button class="btn btn-sm btn-primary" data-action="backup-now">שמירת גיבוי</button>
+             <button class="btn btn-sm" data-action="backup-later">אחר כך</button></span></div>`
+          : ""
       }
       <div class="welcome-actions">
         <button class="btn btn-primary" data-action="new-conversation">💬 שיחה חדשה</button>
@@ -831,6 +839,48 @@ function openConversationMenu() {
 }
 
 // ---------- settings & backup ----------
+const DAY = 24 * 60 * 60 * 1000;
+const BACKUP_EVERY_DAYS = 14;
+if (!localStorage.getItem("firstUseAt")) localStorage.setItem("firstUseAt", new Date().toISOString());
+
+function backupDue() {
+  if (!state.conversations.some((c) => c.messageCount > 0)) return false;
+  if (Date.now() < Number(localStorage.getItem("backupSnoozeUntil") || 0)) return false;
+  const since = localStorage.getItem("lastBackupAt") || localStorage.getItem("firstUseAt");
+  return Date.now() - new Date(since).getTime() > BACKUP_EVERY_DAYS * DAY;
+}
+
+function lastBackupText() {
+  const last = localStorage.getItem("lastBackupAt");
+  if (!last) return "עדיין לא נשמר גיבוי.";
+  const days = Math.floor((Date.now() - new Date(last).getTime()) / DAY);
+  return `גיבוי אחרון: ${days === 0 ? "היום" : days === 1 ? "אתמול" : `לפני ${days} ימים`}.`;
+}
+
+// On a phone, the share sheet lets the file go straight to iCloud / Google Drive / Files.
+async function saveBackup() {
+  const name = `journal-backup-${new Date().toISOString().slice(0, 10)}.json`;
+  const file = new File([await exportBackup()], name, { type: "application/json" });
+  const touch = matchMedia("(pointer: coarse)").matches;
+  if (touch && navigator.canShare?.({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file], title: "גיבוי - היומן שלי" });
+    } catch (err) {
+      if (err.name === "AbortError") return false;
+      throw err;
+    }
+  } else {
+    const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(file), download: name });
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  }
+  localStorage.setItem("lastBackupAt", new Date().toISOString());
+  localStorage.removeItem("backupSnoozeUntil");
+  renderSidebar();
+  toast("הגיבוי נשמר");
+  return true;
+}
+
 function openSettings() {
   const key = getApiKey();
   openModal(`
@@ -844,9 +894,10 @@ function openSettings() {
     </div>
     <hr style="border:0;border-top:1px solid var(--line);margin:22px 0 16px">
     <div class="field"><label>גיבוי ושחזור</label>
-      <span class="hint">כל היומנים, השיחות והמקורות שמורים בדפדפן הזה בלבד. כדאי לגבות מדי פעם, ובעזרת הקובץ אפשר גם להעביר הכול למכשיר אחר.</span></div>
+      <span class="hint">כל היומנים, השיחות והמקורות שמורים במכשיר הזה בלבד. כדאי לשמור גיבוי ב-iCloud או ב-Google Drive מדי פעם. בעזרת הקובץ אפשר גם להעביר הכול למכשיר אחר.</span>
+      <span class="hint"><b>${lastBackupText()}</b></span></div>
     <div class="modal-actions" style="margin-top:0">
-      <button class="btn" id="sExport">⬇ הורדת גיבוי</button>
+      <button class="btn" id="sExport">⬇ שמירת גיבוי</button>
       <label class="btn">⬆ שחזור מגיבוי<input type="file" id="sImport" accept=".json,application/json" hidden></label>
     </div>`);
   $("#sSave").addEventListener("click", () => {
@@ -864,13 +915,11 @@ function openSettings() {
     if (!location.hash || location.hash === "#/") renderHome();
   });
   $("#sExport").addEventListener("click", async () => {
-    const blob = new Blob([await exportBackup()], { type: "application/json" });
-    const a = Object.assign(document.createElement("a"), {
-      href: URL.createObjectURL(blob),
-      download: `journal-backup-${new Date().toISOString().slice(0, 10)}.json`,
-    });
-    a.click();
-    URL.revokeObjectURL(a.href);
+    try {
+      if (await saveBackup()) closeModal();
+    } catch (err) {
+      toast("הגיבוי נכשל: " + err.message, true);
+    }
   });
   $("#sImport").addEventListener("change", async (e) => {
     const f = e.target.files[0];
@@ -977,6 +1026,17 @@ document.addEventListener("click", async (e) => {
     case "settings":
       closeSidebar();
       return openSettings();
+    case "backup-now":
+      try {
+        if (await saveBackup()) renderHome();
+      } catch (err) {
+        toast("הגיבוי נכשל: " + err.message, true);
+      }
+      return;
+    case "backup-later":
+      localStorage.setItem("backupSnoozeUntil", String(Date.now() + 3 * DAY));
+      renderSidebar();
+      return renderHome();
     case "add-source":
       return openAddSource();
     case "new-template":
@@ -1016,3 +1076,5 @@ document.addEventListener("click", async (e) => {
 // ---------- boot ----------
 await loadState().catch((e) => toast(e.message, true));
 route();
+// Ask the browser not to evict this site's data under storage pressure.
+navigator.storage?.persisted?.().then((done) => done || navigator.storage.persist()).catch(() => {});

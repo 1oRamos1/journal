@@ -156,6 +156,9 @@ button { cursor: pointer; }
 }
 
 /* welcome */
+.notice-actions { display: inline-flex; gap: 6px; }
+.nav-item.has-dot::after { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--caramel); margin-inline-start: auto; }
+.notice + .notice { margin-top: 10px; }
 .notice { display: flex; align-items: center; justify-content: center; gap: 12px; flex-wrap: wrap; margin: 18px auto 0; max-width: 560px; box-shadow: none; background: #fff6e8; }
 .welcome { text-align: center; padding-top: 8vh; }
 .welcome .big { font-size: 56px; }
