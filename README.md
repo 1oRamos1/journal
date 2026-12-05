@@ -23,7 +23,7 @@
 
 ## פרסום (GitHub Pages)
 
-הקובץ `.github/workflows/pages.yml` מפרסם את האתר בכל push לענף `claude/peaceful-newton-lnu4fa`. בהגדרות הריפו, תחת Settings → Pages → Build and deployment, צריך לבחור Source: **GitHub Actions**.
+קבצי האתר נמצאים בשורש הריפו. בהגדרות הריפו, תחת Settings → Pages → Build and deployment, בוחרים Source: **Deploy from a branch**, את הענף `claude/peaceful-newton-lnu4fa` ואת התיקייה `/ (root)`. מכאן כל push מתפרסם אוטומטית.
 
 ## הרצה מקומית
 
