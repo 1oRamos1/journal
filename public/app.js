@@ -1,0 +1,982 @@
+// ---------- tiny helpers ----------
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const esc = (s = "") =>
+  String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+const state = {
+  sources: [],
+  folders: [],
+  templates: [],
+  conversations: [],
+  current: null, // full conversation object when in chat
+  streaming: false,
+  collapsed: new Set(JSON.parse(localStorage.getItem("collapsed") || "[]")),
+  booksResult: null,
+};
+
+async function api(path, opts = {}) {
+  const init = { ...opts };
+  if (opts.body && !(opts.body instanceof FormData)) {
+    init.headers = { "Content-Type": "application/json" };
+    init.body = JSON.stringify(opts.body);
+  }
+  const res = await fetch(path, init);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "משהו השתבש");
+  return data;
+}
+
+function toast(msg, isError = false) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.className = "toast" + (isError ? " error" : "");
+  t.hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => (t.hidden = true), 3200);
+}
+
+const fmtDate = (iso) => {
+  const d = new Date(iso);
+  const today = new Date();
+  if (d.toDateString() === today.toDateString())
+    return d.toLocaleTimeString("he-IL", { hour: "2-digit", minute: "2-digit" });
+  return d.toLocaleDateString("he-IL", { day: "numeric", month: "short" });
+};
+const fmtSize = (n = 0) => (n > 1e6 ? (n / 1e6).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1e3)) + " KB");
+const activeSources = () => state.sources.filter((s) => !s.archived);
+const sourceName = (sid) => state.sources.find((s) => s.id === sid)?.title || "מקור שנמחק";
+
+// Minimal, safe markdown: headings, lists, bold/italic, quotes, code, hr.
+function md(text = "") {
+  const inline = (s) =>
+    esc(s)
+      .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+      .replace(/(^|[^*])\*(?!\s)(.+?)\*(?!\*)/g, "$1<em>$2</em>")
+      .replace(/`([^`]+)`/g, "<code>$1</code>");
+  const out = [];
+  let list = null;
+  let para = [];
+  const flushPara = () => {
+    if (para.length) out.push(`<p>${para.map(inline).join("<br>")}</p>`);
+    para = [];
+  };
+  const closeList = () => {
+    if (list) out.push(`</${list}>`);
+    list = null;
+  };
+  for (const raw of text.split("\n")) {
+    const line = raw.trimEnd();
+    let m;
+    if (!line.trim()) {
+      flushPara();
+      closeList();
+    } else if ((m = line.match(/^(#{1,4})\s+(.*)$/))) {
+      flushPara();
+      closeList();
+      const level = Math.min(Math.max(m[1].length, 2), 3);
+      out.push(`<h${level}>${inline(m[2])}</h${level}>`);
+    } else if (/^\s*(---|\*\*\*)\s*$/.test(line)) {
+      flushPara();
+      closeList();
+      out.push("<hr>");
+    } else if ((m = line.match(/^\s*[-*•]\s+(.*)$/)) || (m = line.match(/^\s*\d+[.)]\s+(.*)$/))) {
+      flushPara();
+      const type = /^\s*\d/.test(line) ? "ol" : "ul";
+      if (list !== type) {
+        closeList();
+        out.push(`<${type}>`);
+        list = type;
+      }
+      out.push(`<li>${inline(m[1])}</li>`);
+    } else if ((m = line.match(/^>\s?(.*)$/))) {
+      flushPara();
+      closeList();
+      out.push(`<blockquote>${inline(m[1])}</blockquote>`);
+    } else {
+      closeList();
+      para.push(line);
+    }
+  }
+  flushPara();
+  closeList();
+  return out.join("");
+}
+
+// ---------- data ----------
+async function loadState() {
+  const data = await api("/api/state");
+  Object.assign(state, data);
+  renderSidebar();
+}
+
+function convMeta(id) {
+  return state.conversations.find((c) => c.id === id);
+}
+
+// ---------- sidebar ----------
+function renderSidebar() {
+  const q = $("#search").value.trim().toLowerCase();
+  const route = location.hash;
+  const convs = state.conversations
+    .filter((c) => !q || c.title.toLowerCase().includes(q))
+    .sort((a, b) => (b.pinned - a.pinned) || b.updatedAt.localeCompare(a.updatedAt));
+
+  const convItem = (c) =>
+    `<button class="conv-item ${route === "#/c/" + c.id ? "active" : ""}" data-open="${c.id}" title="${esc(c.title)}">${
+      c.pinned ? "📌 " : ""
+    }<span class="t">${esc(c.title)}</span><span class="date">${fmtDate(c.updatedAt)}</span></button>`;
+
+  const groups = state.folders.map((f) => ({ ...f, items: convs.filter((c) => c.folderId === f.id) }));
+  const loose = convs.filter((c) => !c.folderId || !state.folders.some((f) => f.id === c.folderId));
+
+  let html = groups
+    .map(
+      (f) => `
+    <div class="folder ${state.collapsed.has(f.id) ? "collapsed" : ""}">
+      <div class="folder-head" data-toggle="${f.id}" role="button">
+        <span class="caret">▼</span><span>${esc(f.icon)}</span>
+        <span class="name">${esc(f.name)}</span>
+        <span class="folder-tools">
+          <button class="icon-btn small" data-folder-books="${f.id}" title="המלצות ספרים לתיקייה">📖</button>
+          <button class="icon-btn small" data-folder-edit="${f.id}" title="עריכה">✎</button>
+        </span>
+        <span class="count">${f.items.length}</span>
+      </div>
+      <div class="conv-list">${f.items.map(convItem).join("") || '<div class="empty-note">אין שיחות עדיין</div>'}</div>
+    </div>`
+    )
+    .join("");
+
+  html += `
+    <div class="folder ${state.collapsed.has("_loose") ? "collapsed" : ""}">
+      <div class="folder-head" data-toggle="_loose" role="button">
+        <span class="caret">▼</span><span>💬</span><span class="name">ללא תיקייה</span>
+        <span class="count">${loose.length}</span>
+      </div>
+      <div class="conv-list">${loose.map(convItem).join("") || '<div class="empty-note">אין שיחות</div>'}</div>
+    </div>`;
+  $("#tree").innerHTML = html;
+
+  $("#quickJournals").innerHTML = state.templates
+    .slice(0, 6)
+    .map((t) => `<button class="chip-btn" data-start-template="${t.id}">${esc(t.icon)} ${esc(t.name)}</button>`)
+    .join("");
+
+  $$(".nav-item").forEach((b) => b.classList.toggle("active", route === "#/" + b.dataset.view));
+}
+
+$("#search").addEventListener("input", renderSidebar);
+
+// ---------- routing ----------
+const view = $("#view");
+
+async function route() {
+  const hash = location.hash || "#/";
+  closeSidebar();
+  state.current = null;
+  const m = hash.match(/^#\/c\/(.+)$/);
+  try {
+    if (m) await renderChat(m[1]);
+    else if (hash === "#/sources") renderSources();
+    else if (hash === "#/templates") renderTemplates();
+    else if (hash === "#/books") renderBooks();
+    else renderHome();
+  } catch (e) {
+    toast(e.message, true);
+    location.hash = "#/";
+  }
+  renderSidebar();
+}
+window.addEventListener("hashchange", route);
+
+function setTopTitle(t) {
+  $("#topbarTitle").textContent = t;
+  document.title = t === "היומן שלי" ? t : `${t} · היומן שלי`;
+}
+
+// ---------- home ----------
+function renderHome() {
+  setTopTitle("היומן שלי");
+  const hasSources = activeSources().length > 0;
+  view.innerHTML = `
+    <div class="page welcome">
+      <div class="big">📔</div>
+      <h1>שלום, טוב שבאת</h1>
+      <p class="lead">מקום שקט לכתוב, לחשוב ולשוחח - על בסיס הספרים והמקורות שבחרת.</p>
+      <div class="welcome-actions">
+        <button class="btn btn-primary" data-action="new-conversation">💬 שיחה חדשה</button>
+        <button class="btn" data-go="#/templates">🗒️ בניית יומן מובנה</button>
+        <button class="btn" data-go="#/sources">📚 ${hasSources ? "המקורות שלי" : "הוספת מקור ראשון"}</button>
+      </div>
+      <div class="steps">
+        <div class="card"><div class="n">1</div><b>מוסיפים מקורות</b><div class="card-meta">ספרים, מאמרים, סיכומים או הערות - PDF, קובץ טקסט או הדבקה.</div></div>
+        <div class="card"><div class="n">2</div><b>בונים יומן</b><div class="card-meta">יומן יומי או מעקב משימות עם השאלות שלך, מבוסס על המקורות שבחרת.</div></div>
+        <div class="card"><div class="n">3</div><b>משוחחים ומסכמים</b><div class="card-meta">שיחה עם מלווה חם, סיכום תובנות בלחיצה, והמלצות לספרים להמשך.</div></div>
+      </div>
+    </div>`;
+}
+
+// ---------- sources ----------
+function renderSources() {
+  setTopTitle("מקורות");
+  const list = activeSources();
+  view.innerHTML = `
+    <div class="page">
+      <div class="page-head">
+        <div><h1>📚 מקורות</h1><p class="lead">הידע שעליו המלווה נשען. בוחרים אילו מקורות לכל שיחה או יומן.</p></div>
+        <button class="btn btn-primary" data-action="add-source">＋ הוספת מקור</button>
+      </div>
+      ${
+        list.length
+          ? `<div class="grid">${list
+              .map(
+                (s) => `
+            <div class="card">
+              <div class="card-title">${s.type === "pdf" ? "📕" : "📄"} ${esc(s.title)}</div>
+              ${s.description ? `<div class="card-meta">${esc(s.description)}</div>` : ""}
+              <div class="card-meta">${s.type === "pdf" ? "PDF" : "טקסט"} · ${fmtSize(s.size)} · ${fmtDate(s.createdAt)}</div>
+              <div class="card-actions">
+                <button class="btn btn-sm" data-view-source="${s.id}">צפייה</button>
+                <button class="btn btn-sm" data-chat-source="${s.id}">💬 שיחה על המקור</button>
+                <button class="btn btn-sm btn-danger" data-del-source="${s.id}">מחיקה</button>
+              </div>
+            </div>`
+              )
+              .join("")}</div>`
+          : `<div class="card empty-chat"><div class="big">📚</div><p>עדיין אין מקורות. אפשר להעלות PDF של ספר, קובץ טקסט, או להדביק סיכום.</p></div>`
+      }
+    </div>`;
+}
+
+function openAddSource() {
+  let mode = "file";
+  openModal(`
+    <h2>הוספת מקור</h2>
+    <div class="field"><div class="seg" id="srcMode"><button class="on" data-mode="file">📎 קובץ</button><button data-mode="text">✍️ הדבקת טקסט</button></div></div>
+    <div class="field"><label>שם המקור</label><input class="input" id="srcTitle" placeholder="למשל: האדם מחפש משמעות - ויקטור פרנקל"></div>
+    <div class="field"><label>תיאור קצר (לא חובה)</label><input class="input" id="srcDesc" placeholder="על מה המקור ולמה הוא חשוב לי"></div>
+    <div class="field" id="srcFileField"><label>קובץ</label><input class="input" type="file" id="srcFile" accept=".pdf,.txt,.md,.markdown,.csv,.json,text/plain,application/pdf">
+      <span class="hint">PDF (עד 30MB), TXT או Markdown.</span></div>
+    <div class="field" id="srcTextField" hidden><label>תוכן</label><textarea class="textarea" id="srcText" rows="10" placeholder="הדביקו כאן את הטקסט…"></textarea></div>
+    <div class="modal-actions"><button class="btn btn-primary" id="srcSave">שמירה</button><button class="btn" data-action="close-modal">ביטול</button></div>`);
+  $$("#srcMode button").forEach((b) =>
+    b.addEventListener("click", () => {
+      mode = b.dataset.mode;
+      $$("#srcMode button").forEach((x) => x.classList.toggle("on", x === b));
+      $("#srcFileField").hidden = mode !== "file";
+      $("#srcTextField").hidden = mode !== "text";
+    })
+  );
+  $("#srcSave").addEventListener("click", async (e) => {
+    const fd = new FormData();
+    fd.append("title", $("#srcTitle").value);
+    fd.append("description", $("#srcDesc").value);
+    if (mode === "file") {
+      const f = $("#srcFile").files[0];
+      if (!f) return toast("בחרו קובץ", true);
+      fd.append("file", f);
+    } else {
+      if (!$("#srcText").value.trim()) return toast("הדביקו טקסט", true);
+      fd.append("text", $("#srcText").value);
+    }
+    e.target.disabled = true;
+    e.target.innerHTML = '<span class="spinner"></span> מעלה…';
+    try {
+      await api("/api/sources", { method: "POST", body: fd });
+      closeModal();
+      await loadState();
+      if (location.hash === "#/sources") renderSources();
+      toast("המקור נוסף");
+    } catch (err) {
+      toast(err.message, true);
+      e.target.disabled = false;
+      e.target.textContent = "שמירה";
+    }
+  });
+}
+
+async function viewSource(id) {
+  const s = state.sources.find((x) => x.id === id);
+  if (s.type === "pdf") return window.open(`/api/sources/${id}/content`, "_blank");
+  const { text } = await api(`/api/sources/${id}/content`);
+  openModal(`<h2>${esc(s.title)}</h2><div class="source-preview">${esc(text)}</div>
+    <div class="modal-actions"><button class="btn" data-action="close-modal">סגירה</button></div>`, true);
+}
+
+// ---------- templates (structured journals) ----------
+function renderTemplates() {
+  setTopTitle("יומנים מובנים");
+  view.innerHTML = `
+    <div class="page">
+      <div class="page-head">
+        <div><h1>🗒️ יומנים מובנים</h1><p class="lead">בונים יומן יומי או מעקב משימות: שאלות משלך, מקורות שבחרת, והמלווה מוביל/ה אותך שאלה אחרי שאלה.</p></div>
+        <button class="btn btn-primary" data-action="new-template">＋ יומן חדש</button>
+      </div>
+      ${
+        state.templates.length
+          ? `<div class="grid">${state.templates
+              .map(
+                (t) => `
+            <div class="card">
+              <div class="card-title">${esc(t.icon)} ${esc(t.name)}</div>
+              <div class="card-meta"><span class="pill">${t.kind === "tasks" ? "מעקב משימות" : "יומן"}</span> · ${t.questions.length} שאלות · ${t.sourceIds.length} מקורות</div>
+              <div class="card-meta" style="margin-top:6px">${t.questions.slice(0, 2).map(esc).join(" · ")}${t.questions.length > 2 ? " …" : ""}</div>
+              <div class="card-actions">
+                <button class="btn btn-sm btn-primary" data-start-template="${t.id}">▶ התחלה</button>
+                <button class="btn btn-sm" data-edit-template="${t.id}">עריכה</button>
+                <button class="btn btn-sm btn-danger" data-del-template="${t.id}">מחיקה</button>
+              </div>
+            </div>`
+              )
+              .join("")}</div>`
+          : `<div class="card empty-chat"><div class="big">🗒️</div><p>עוד לא נבנה יומן. נסו להתחיל מתבנית מוכנה:</p>
+             <div class="welcome-actions" style="margin:12px 0 0">
+               <button class="btn" data-preset="daily">🌅 יומן בוקר</button>
+               <button class="btn" data-preset="evening">🌙 יומן ערב</button>
+               <button class="btn" data-preset="tasks">✅ מעקב משימות</button>
+             </div></div>`
+      }
+    </div>`;
+}
+
+const PRESETS = {
+  daily: {
+    name: "יומן בוקר",
+    kind: "journal",
+    icon: "🌅",
+    questions: ["איך אני מרגיש/ה הבוקר, בגוף ובנפש?", "על מה אני מודה היום?", "מה הדבר האחד שהכי חשוב לי שיקרה היום?", "איזו כוונה אני רוצה לקחת איתי ליום?"],
+  },
+  evening: {
+    name: "יומן ערב",
+    kind: "journal",
+    icon: "🌙",
+    questions: ["מה היה הרגע הטוב ביותר היום?", "מה היה קשה, ואיך התמודדתי?", "מה למדתי על עצמי היום?", "מה אני רוצה לשחרר לפני השינה?"],
+  },
+  tasks: {
+    name: "מעקב משימות שבועי",
+    kind: "tasks",
+    icon: "✅",
+    questions: ["אילו משימות השלמתי מאז הפעם הקודמת?", "מה תקוע, ומה עוצר אותי?", "מה שלוש המשימות החשובות להמשך?", "איזה צעד קטן אני יכול/ה לעשות כבר היום?"],
+  },
+};
+
+function openTemplateEditor(t = null, preset = null) {
+  const data = t || { name: "", kind: "journal", icon: "📔", questions: ["", "", ""], sourceIds: [], instructions: "", folderId: null, ...(preset || {}) };
+  let kind = data.kind;
+  const sourcesList = activeSources();
+  openModal(
+    `
+    <h2>${t ? "עריכת יומן" : "יומן מובנה חדש"}</h2>
+    <div class="row">
+      <div class="field" style="flex:3"><label>שם</label><input class="input" id="tName" value="${esc(data.name)}" placeholder="למשל: יומן הכרת תודה"></div>
+      <div class="field" style="flex:1;min-width:80px"><label>אייקון</label><input class="input" id="tIcon" value="${esc(data.icon)}" maxlength="4"></div>
+    </div>
+    <div class="field"><label>סוג</label><div class="seg" id="tKind">
+      <button data-kind="journal" class="${kind === "journal" ? "on" : ""}">📔 יומן</button>
+      <button data-kind="tasks" class="${kind === "tasks" ? "on" : ""}">✅ מעקב משימות</button></div></div>
+    <div class="field"><label>שאלות</label><span class="hint">המלווה ישאל/תשאל אותן לפי הסדר, אחת בכל פעם.</span>
+      <div class="q-list" id="qList"></div>
+      <button class="btn btn-sm btn-soft" id="addQ" style="align-self:flex-start">＋ שאלה</button></div>
+    <div class="field"><label>מקורות שהיומן יתבסס עליהם</label>
+      ${
+        sourcesList.length
+          ? `<div class="checklist">${sourcesList
+              .map((s) => `<label class="check"><input type="checkbox" value="${s.id}" ${data.sourceIds.includes(s.id) ? "checked" : ""}> ${esc(s.title)}</label>`)
+              .join("")}</div>`
+          : `<span class="hint">אין עדיין מקורות - אפשר להוסיף בעמוד "מקורות".</span>`
+      }</div>
+    <div class="field"><label>תיקייה לשיחות של היומן</label>${folderSelect("tFolder", data.folderId)}</div>
+    <div class="field"><label>הנחיות נוספות למלווה (לא חובה)</label>
+      <textarea class="textarea" id="tInstr" rows="3" placeholder="למשל: התמקד/י בכלים מעולם ה-CBT, ותזכיר/י לי לנשום.">${esc(data.instructions)}</textarea></div>
+    <div class="modal-actions"><button class="btn btn-primary" id="tSave">שמירה</button><button class="btn" data-action="close-modal">ביטול</button></div>`,
+    true
+  );
+
+  const qList = $("#qList");
+  const renderQs = (qs) => {
+    qList.innerHTML = qs
+      .map(
+        (q, i) => `<div class="q-row"><span class="num">${i + 1}</span><input class="input" value="${esc(q)}" placeholder="שאלה…">
+        <button class="icon-btn small" data-q-up="${i}" title="למעלה">↑</button><button class="icon-btn small" data-q-del="${i}" title="מחיקה">✕</button></div>`
+      )
+      .join("");
+  };
+  const readQs = () => $$("input", qList).map((i) => i.value);
+  renderQs(data.questions);
+  $("#addQ").addEventListener("click", () => {
+    renderQs([...readQs(), ""]);
+    $$("input", qList).at(-1).focus();
+  });
+  qList.addEventListener("click", (e) => {
+    const qs = readQs();
+    if (e.target.dataset.qDel !== undefined) {
+      qs.splice(+e.target.dataset.qDel, 1);
+      renderQs(qs.length ? qs : [""]);
+    } else if (e.target.dataset.qUp !== undefined) {
+      const i = +e.target.dataset.qUp;
+      if (i > 0) [qs[i - 1], qs[i]] = [qs[i], qs[i - 1]];
+      renderQs(qs);
+    }
+  });
+  $$("#tKind button").forEach((b) =>
+    b.addEventListener("click", () => {
+      kind = b.dataset.kind;
+      $$("#tKind button").forEach((x) => x.classList.toggle("on", x === b));
+    })
+  );
+  $("#tSave").addEventListener("click", async () => {
+    const body = {
+      name: $("#tName").value,
+      icon: $("#tIcon").value || "📔",
+      kind,
+      questions: readQs(),
+      sourceIds: $$(".checklist input:checked").map((i) => i.value),
+      folderId: $("#tFolder").value || null,
+      instructions: $("#tInstr").value,
+    };
+    try {
+      await api(t ? `/api/templates/${t.id}` : "/api/templates", { method: t ? "PUT" : "POST", body });
+      closeModal();
+      await loadState();
+      renderTemplates();
+      toast("היומן נשמר");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+}
+
+function folderSelect(idAttr, selected) {
+  return `<select class="select" id="${idAttr}"><option value="">ללא תיקייה</option>${state.folders
+    .map((f) => `<option value="${f.id}" ${f.id === selected ? "selected" : ""}>${esc(f.icon)} ${esc(f.name)}</option>`)
+    .join("")}</select>`;
+}
+
+// ---------- folders ----------
+function openFolderEditor(folder = null) {
+  openModal(`
+    <h2>${folder ? "עריכת תיקייה" : "תיקייה חדשה"}</h2>
+    <div class="row">
+      <div class="field" style="flex:3"><label>שם</label><input class="input" id="fName" value="${esc(folder?.name || "")}" placeholder="למשל: יומני בוקר, סיכומי ספרים, זוגיות"></div>
+      <div class="field" style="flex:1;min-width:80px"><label>אייקון</label><input class="input" id="fIcon" value="${esc(folder?.icon || "📁")}" maxlength="4"></div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-primary" id="fSave">שמירה</button>
+      <button class="btn" data-action="close-modal">ביטול</button>
+      ${folder ? `<button class="btn btn-danger" id="fDel" style="margin-inline-start:auto">מחיקת תיקייה</button>` : ""}
+    </div>`);
+  $("#fName").focus();
+  $("#fSave").addEventListener("click", async () => {
+    try {
+      const body = { name: $("#fName").value, icon: $("#fIcon").value };
+      await api(folder ? `/api/folders/${folder.id}` : "/api/folders", { method: folder ? "PATCH" : "POST", body });
+      closeModal();
+      await loadState();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+  $("#fDel")?.addEventListener("click", async () => {
+    if (!confirm("למחוק את התיקייה? השיחות שבה יישמרו תחת \"ללא תיקייה\".")) return;
+    await api(`/api/folders/${folder.id}`, { method: "DELETE" });
+    closeModal();
+    await loadState();
+  });
+}
+
+// ---------- new conversation ----------
+function openNewConversation(preselectSourceId = null) {
+  const sourcesList = activeSources();
+  const currentFolder = state.current?.folderId || null;
+  openModal(
+    `
+    <h2>שיחה חדשה</h2>
+    <div class="field"><label>נושא השיחה (לא חובה)</label><input class="input" id="cTitle" placeholder="למשל: מה מעסיק אותי השבוע"></div>
+    <div class="field"><label>תיקייה</label>${folderSelect("cFolder", currentFolder)}</div>
+    <div class="field"><label>מקורות לשיחה</label><span class="hint">המלווה יתבסס/תתבסס על המקורות שתבחרו.</span>
+      ${
+        sourcesList.length
+          ? `<div class="checklist">${sourcesList
+              .map(
+                (s) =>
+                  `<label class="check"><input type="checkbox" value="${s.id}" ${s.id === preselectSourceId ? "checked" : ""}> ${esc(s.title)}<span class="meta">${s.type === "pdf" ? "PDF" : "טקסט"}</span></label>`
+              )
+              .join("")}</div>`
+          : `<span class="hint">אין עדיין מקורות. אפשר לשוחח גם בלי, או <a href="#/sources" data-action="close-modal">להוסיף מקור</a>.</span>`
+      }</div>
+    ${
+      state.templates.length
+        ? `<div class="field"><label>או התחלה מיומן מובנה</label><div class="quick-journals">${state.templates
+            .map((t) => `<button class="chip-btn" data-start-template="${t.id}">${esc(t.icon)} ${esc(t.name)}</button>`)
+            .join("")}</div></div>`
+        : ""
+    }
+    <div class="modal-actions"><button class="btn btn-primary" id="cCreate">פתיחת שיחה</button><button class="btn" data-action="close-modal">ביטול</button></div>`
+  );
+  $("#cCreate").addEventListener("click", async () => {
+    try {
+      const conv = await api("/api/conversations", {
+        method: "POST",
+        body: {
+          title: $("#cTitle").value,
+          folderId: $("#cFolder").value || null,
+          sourceIds: $$(".checklist input:checked").map((i) => i.value),
+        },
+      });
+      closeModal();
+      await loadState();
+      location.hash = "#/c/" + conv.id;
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+}
+
+async function startTemplate(templateId) {
+  try {
+    const conv = await api("/api/conversations", { method: "POST", body: { templateId } });
+    closeModal();
+    await loadState();
+    state.autostart = conv.id;
+    location.hash = "#/c/" + conv.id;
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+// ---------- chat ----------
+async function renderChat(id) {
+  const conv = await api(`/api/conversations/${id}`);
+  state.current = conv;
+  setTopTitle(conv.title);
+  const template = state.templates.find((t) => t.id === conv.templateId);
+  view.innerHTML = `
+    <div class="chat">
+      <div class="chat-head">
+        <input class="chat-title" id="chatTitle" value="${esc(conv.title)}" aria-label="שם השיחה">
+        <div class="chat-tools">
+          <button class="btn btn-sm btn-soft" id="btnSummary" title="סיכום, נקודות, מסקנות והארות">📝 סיכום<span class="hide-mobile"> ותובנות</span></button>
+          <button class="btn btn-sm btn-soft" id="btnBooks" title="המלצות לספרים לפי השיחה">📖 ספרים</button>
+          <button class="btn btn-sm" id="btnSources" title="מקורות השיחה">📎 מקורות<span class="hide-mobile"> (${conv.sourceIds.length})</span></button>
+          <button class="btn btn-sm" id="btnMore" title="אפשרויות">⋯</button>
+        </div>
+      </div>
+      <div class="chat-sources">${template ? `<span class="source-chip">${esc(template.icon)} ${esc(template.name)}</span>` : ""}${conv.sourceIds
+        .map((s) => `<span class="source-chip">📄 ${esc(sourceName(s))}</span>`)
+        .join("")}</div>
+      <div class="messages" id="messages"><div class="messages-inner" id="msgInner"></div></div>
+      <div class="composer-wrap">
+        <div class="composer">
+          <textarea id="input" rows="1" placeholder="מה עובר עליך?"></textarea>
+          <button class="send-btn" id="send" aria-label="שליחה">➤</button>
+        </div>
+        <div class="composer-hint">Enter לשליחה · Shift+Enter לשורה חדשה</div>
+      </div>
+    </div>`;
+
+  renderMessages();
+
+  $("#chatTitle").addEventListener("change", async (e) => {
+    const title = e.target.value.trim();
+    if (!title) return;
+    await api(`/api/conversations/${conv.id}`, { method: "PATCH", body: { title } });
+    conv.title = title;
+    setTopTitle(title);
+    await loadState();
+  });
+
+  const input = $("#input");
+  const autosize = () => {
+    input.style.height = "auto";
+    input.style.height = Math.min(input.scrollHeight, 200) + "px";
+  };
+  input.addEventListener("input", autosize);
+  input.addEventListener("keydown", (e) => {
+    const touch = matchMedia("(pointer: coarse)").matches;
+    if (e.key === "Enter" && !e.shiftKey && !touch && !e.isComposing) {
+      e.preventDefault();
+      sendMessage();
+    }
+  });
+  $("#send").addEventListener("click", () => sendMessage());
+  $("#btnSummary").addEventListener("click", () => runSummary());
+  $("#btnBooks").addEventListener("click", () => runConversationBooks());
+  $("#btnSources").addEventListener("click", () => openConversationSources());
+  $("#btnMore").addEventListener("click", () => openConversationMenu());
+
+  if (state.autostart === conv.id || (conv.messages.length && conv.messages.at(-1).role === "user" && conv.messages.at(-1).hidden)) {
+    state.autostart = null;
+    sendMessage({ opening: true });
+  } else if (!matchMedia("(pointer: coarse)").matches) {
+    input.focus();
+  }
+}
+
+function msgHtml(m) {
+  return `<div class="msg ${m.role}"><div class="bubble md">${md(m.content)}</div>${m.ts ? `<div class="time">${fmtDate(m.ts)}</div>` : ""}</div>`;
+}
+
+function renderMessages() {
+  const conv = state.current;
+  const inner = $("#msgInner");
+  if (!inner) return;
+  const visible = conv.messages.filter((m) => !m.hidden);
+  let html = visible.length
+    ? visible.map(msgHtml).join("")
+    : `<div class="empty-chat"><div class="big">🕯️</div><p>זה מקום בטוח. אפשר להתחיל מכל מקום - מה שעל הלב עכשיו.</p></div>`;
+  if (conv.summary) html += insightPanel("summary", "📝 סיכום ותובנות", conv.summary);
+  if (conv.recommendations) html += insightPanel("books", "📖 ספרים מומלצים", conv.recommendations);
+  inner.innerHTML = html;
+  bindPanelButtons();
+  scrollDown();
+}
+
+function insightPanel(kind, title, data) {
+  return `<div class="panel" id="panel-${kind}">
+    <div class="panel-head"><h3>${title}</h3>
+      <span><button class="btn btn-sm" data-copy="${kind}">העתקה</button>
+      <button class="btn btn-sm" data-refresh="${kind}">רענון</button></span></div>
+    <div class="card-meta">נוצר ${fmtDate(data.createdAt)}</div>
+    <div class="md">${md(data.text)}</div></div>`;
+}
+
+function bindPanelButtons() {
+  $$("[data-copy]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const kind = b.dataset.copy;
+      const text = kind === "summary" ? state.current.summary.text : state.current.recommendations.text;
+      await navigator.clipboard.writeText(text);
+      toast("הועתק");
+    })
+  );
+  $$("[data-refresh]").forEach((b) =>
+    b.addEventListener("click", () => (b.dataset.refresh === "summary" ? runSummary() : runConversationBooks()))
+  );
+}
+
+function scrollDown() {
+  const box = $("#messages");
+  if (box) box.scrollTop = box.scrollHeight;
+}
+
+async function sendMessage({ opening = false, addSourceIds = [] } = {}) {
+  if (state.streaming) return;
+  const conv = state.current;
+  const input = $("#input");
+  const text = opening ? "" : input.value.trim();
+  if (!opening && !text) return;
+
+  state.streaming = true;
+  $("#send").disabled = true;
+  if (!opening) {
+    conv.messages.push({ role: "user", content: text, ts: new Date().toISOString() });
+    input.value = "";
+    input.style.height = "auto";
+  }
+  renderMessages();
+  $(".empty-chat", $("#msgInner"))?.remove();
+
+  const holder = document.createElement("div");
+  holder.className = "msg assistant";
+  holder.innerHTML = `<div class="bubble md"><span class="typing"><i></i><i></i><i></i></span></div>`;
+  const panelAnchor = $(".panel", $("#msgInner"));
+  $("#msgInner").insertBefore(holder, panelAnchor);
+  scrollDown();
+
+  let reply = "";
+  let failed = null;
+  try {
+    const res = await fetch(`/api/conversations/${conv.id}/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, addSourceIds }),
+    });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || "שגיאה בשליחה");
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    const bubble = $(".bubble", holder);
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) >= 0) {
+        const chunk = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        const ev = chunk.match(/^event: (.+)$/m)?.[1];
+        const data = JSON.parse(chunk.match(/^data: (.+)$/m)?.[1] || "{}");
+        if (ev === "delta") {
+          reply += data.text;
+          bubble.innerHTML = md(reply);
+          const box = $("#messages");
+          if (box && box.scrollHeight - box.scrollTop - box.clientHeight < 160) scrollDown();
+        } else if (ev === "error") {
+          failed = data.error;
+        }
+      }
+    }
+  } catch (err) {
+    failed = err.message;
+  }
+
+  if (state.current !== conv) {
+    state.streaming = false;
+    return;
+  }
+  if (reply) {
+    conv.messages.push({ role: "assistant", content: reply, ts: new Date().toISOString() });
+  } else if (!opening) {
+    conv.messages.pop();
+    input.value = text;
+  }
+  if (failed) toast(failed, true);
+  state.streaming = false;
+  $("#send").disabled = false;
+  renderMessages();
+  loadState();
+}
+
+async function runSummary() {
+  const conv = state.current;
+  const anchor = $("#panel-summary") || document.createElement("div");
+  if (!anchor.id) {
+    anchor.className = "panel";
+    anchor.id = "panel-summary";
+    $("#msgInner").appendChild(anchor);
+  }
+  anchor.innerHTML = `<div class="loading-line"><span class="spinner"></span> מסכם/ת את השיחה ומחלץ/ת תובנות…</div>`;
+  anchor.scrollIntoView({ behavior: "smooth", block: "start" });
+  try {
+    conv.summary = await api(`/api/conversations/${conv.id}/summary`, { method: "POST" });
+  } catch (err) {
+    toast(err.message, true);
+  }
+  if (state.current === conv) {
+    renderMessages();
+    $("#panel-summary")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+}
+
+async function runConversationBooks() {
+  const conv = state.current;
+  const anchor = $("#panel-books") || document.createElement("div");
+  if (!anchor.id) {
+    anchor.className = "panel";
+    anchor.id = "panel-books";
+    $("#msgInner").appendChild(anchor);
+  }
+  anchor.innerHTML = `<div class="loading-line"><span class="spinner"></span> מחפש/ת ספרים שמתאימים לנושאי השיחה…</div>`;
+  anchor.scrollIntoView({ behavior: "smooth", block: "start" });
+  try {
+    conv.recommendations = await api("/api/recommendations", { method: "POST", body: { conversationId: conv.id } });
+  } catch (err) {
+    toast(err.message, true);
+  }
+  if (state.current === conv) {
+    renderMessages();
+    $("#panel-books")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+}
+
+function openConversationSources() {
+  const conv = state.current;
+  const others = activeSources().filter((s) => !conv.sourceIds.includes(s.id));
+  openModal(`
+    <h2>מקורות השיחה</h2>
+    ${
+      conv.sourceIds.length
+        ? `<div class="checklist" style="margin-bottom:14px">${conv.sourceIds.map((s) => `<div class="check">📄 ${esc(sourceName(s))}</div>`).join("")}</div>`
+        : `<p class="card-meta">לשיחה הזו אין עדיין מקורות.</p>`
+    }
+    ${
+      others.length
+        ? `<div class="field"><label>הוספת מקורות לשיחה</label><span class="hint">המקורות יצורפו להודעה הבאה שלך ויהיו זמינים מכאן והלאה.</span>
+           <div class="checklist" id="addSrcList">${others.map((s) => `<label class="check"><input type="checkbox" value="${s.id}"> ${esc(s.title)}</label>`).join("")}</div></div>
+           <div class="field"><label>ההודעה שתישלח איתם</label><input class="input" id="addSrcMsg" value="הוספתי מקורות חדשים לשיחה. בוא/י נמשיך בהתחשב גם בהם."></div>
+           <div class="modal-actions"><button class="btn btn-primary" id="addSrcGo">הוספה ושליחה</button><button class="btn" data-action="close-modal">סגירה</button></div>`
+        : `<div class="modal-actions"><button class="btn" data-action="close-modal">סגירה</button><a class="btn" href="#/sources" data-action="close-modal">ניהול מקורות</a></div>`
+    }`);
+  $("#addSrcGo")?.addEventListener("click", () => {
+    const ids = $$("#addSrcList input:checked").map((i) => i.value);
+    if (!ids.length) return toast("בחרו מקור אחד לפחות", true);
+    const msg = $("#addSrcMsg").value.trim() || "הוספתי מקורות חדשים לשיחה.";
+    closeModal();
+    $("#input").value = msg;
+    sendMessage({ addSourceIds: ids }).then(() => route());
+  });
+}
+
+function openConversationMenu() {
+  const conv = state.current;
+  openModal(`
+    <h2>אפשרויות שיחה</h2>
+    <div class="field"><label>שם השיחה</label><input class="input" id="mvTitle" value="${esc(conv.title)}"></div>
+    <div class="field"><label>העברה לתיקייה</label>${folderSelect("mvFolder", conv.folderId)}</div>
+    <div class="modal-actions">
+      <button class="btn btn-primary" id="mvSave">שמירה</button>
+      <button class="btn" id="pinBtn">${conv.pinned ? "ביטול הצמדה" : "📌 הצמדה"}</button>
+      <button class="btn" id="exportBtn">⬇ ייצוא לטקסט</button>
+      <button class="btn btn-danger" id="delConv" style="margin-inline-start:auto">מחיקת שיחה</button>
+    </div>`);
+  $("#mvSave").addEventListener("click", async () => {
+    const title = $("#mvTitle").value.trim() || conv.title;
+    await api(`/api/conversations/${conv.id}`, { method: "PATCH", body: { title, folderId: $("#mvFolder").value || null } });
+    conv.folderId = $("#mvFolder").value || null;
+    conv.title = title;
+    $("#chatTitle").value = title;
+    setTopTitle(title);
+    closeModal();
+    await loadState();
+    toast("נשמר");
+  });
+  $("#pinBtn").addEventListener("click", async () => {
+    conv.pinned = !conv.pinned;
+    await api(`/api/conversations/${conv.id}`, { method: "PATCH", body: { pinned: conv.pinned } });
+    closeModal();
+    await loadState();
+  });
+  $("#exportBtn").addEventListener("click", () => {
+    const lines = [`# ${conv.title}`, ""];
+    conv.messages.filter((m) => !m.hidden).forEach((m) => lines.push(`**${m.role === "user" ? "אני" : "המלווה"}** (${new Date(m.ts).toLocaleString("he-IL")}):`, m.content, ""));
+    if (conv.summary) lines.push("---", conv.summary.text, "");
+    if (conv.recommendations) lines.push("---", conv.recommendations.text);
+    const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
+    const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(blob), download: `${conv.title}.md` });
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+  $("#delConv").addEventListener("click", async () => {
+    if (!confirm("למחוק את השיחה לצמיתות?")) return;
+    await api(`/api/conversations/${conv.id}`, { method: "DELETE" });
+    closeModal();
+    await loadState();
+    location.hash = "#/";
+  });
+}
+
+// ---------- books page ----------
+function renderBooks() {
+  const scopeFolder = state.booksScope || null;
+  state.booksScope = null;
+  setTopTitle("המלצות ספרים");
+  view.innerHTML = `
+    <div class="page">
+      <div class="page-head"><div><h1>📖 המלצות ספרים</h1>
+        <p class="lead">ספרים שמתאימים לנושאים שעלו בשיחות שלך.</p></div></div>
+      <div class="card">
+        <div class="row">
+          <div class="field"><label>על בסיס</label>
+            <select class="select" id="bScope"><option value="">כל השיחות</option>${state.folders
+              .map((f) => `<option value="${f.id}" ${f.id === scopeFolder ? "selected" : ""}>תיקייה: ${esc(f.icon)} ${esc(f.name)}</option>`)
+              .join("")}</select></div>
+          <div class="field"><label>בקשה נוספת (לא חובה)</label><input class="input" id="bExtra" placeholder="למשל: רק ספרים קלים לקריאה, או ספרות יפה"></div>
+        </div>
+        <button class="btn btn-primary" id="bGo">📖 קבלת המלצות</button>
+      </div>
+      <div id="bResult" style="margin-top:16px">${
+        state.booksResult ? `<div class="panel"><div class="md">${md(state.booksResult.text)}</div></div>` : ""
+      }</div>
+    </div>`;
+  $("#bGo").addEventListener("click", async (e) => {
+    e.target.disabled = true;
+    $("#bResult").innerHTML = `<div class="panel"><div class="loading-line"><span class="spinner"></span> קורא/ת את השיחות ובוחר/ת ספרים…</div></div>`;
+    try {
+      state.booksResult = await api("/api/recommendations", {
+        method: "POST",
+        body: { folderId: $("#bScope").value || null, extra: $("#bExtra").value },
+      });
+      $("#bResult").innerHTML = `<div class="panel"><div class="md">${md(state.booksResult.text)}</div></div>`;
+    } catch (err) {
+      $("#bResult").innerHTML = "";
+      toast(err.message, true);
+    }
+    e.target.disabled = false;
+  });
+}
+
+// ---------- modal & sidebar ----------
+function openModal(html, wide = false) {
+  $("#modal").className = "modal" + (wide ? " wide" : "");
+  $("#modal").innerHTML = `<button class="icon-btn modal-close" data-action="close-modal" aria-label="סגירה">✕</button>` + html;
+  $("#modalRoot").hidden = false;
+}
+function closeModal() {
+  $("#modalRoot").hidden = true;
+  $("#modal").innerHTML = "";
+}
+function openSidebar() {
+  $(".app").classList.add("sidebar-open");
+}
+function closeSidebar() {
+  $(".app").classList.remove("sidebar-open");
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("#modalRoot").hidden) closeModal();
+});
+
+// ---------- global click delegation ----------
+document.addEventListener("click", async (e) => {
+  const t = e.target.closest("[data-action],[data-view],[data-go],[data-open],[data-toggle],[data-start-template],[data-edit-template],[data-del-template],[data-preset],[data-view-source],[data-chat-source],[data-del-source],[data-folder-edit],[data-folder-books]");
+  if (!t) return;
+  const d = t.dataset;
+
+  if (d.folderEdit) {
+    e.stopPropagation();
+    return openFolderEditor(state.folders.find((f) => f.id === d.folderEdit));
+  }
+  if (d.folderBooks) {
+    e.stopPropagation();
+    state.booksScope = d.folderBooks;
+    if (location.hash === "#/books") renderBooks();
+    else location.hash = "#/books";
+    return;
+  }
+
+  switch (d.action) {
+    case "new-conversation":
+      closeSidebar();
+      return openNewConversation();
+    case "new-folder":
+      return openFolderEditor();
+    case "add-source":
+      return openAddSource();
+    case "new-template":
+      return openTemplateEditor();
+    case "close-modal":
+      return closeModal();
+    case "open-sidebar":
+      return openSidebar();
+    case "close-sidebar":
+      return closeSidebar();
+  }
+  if (d.view) location.hash = "#/" + d.view;
+  else if (d.go) location.hash = d.go;
+  else if (d.open) location.hash = "#/c/" + d.open;
+  else if (d.toggle) {
+    state.collapsed.has(d.toggle) ? state.collapsed.delete(d.toggle) : state.collapsed.add(d.toggle);
+    localStorage.setItem("collapsed", JSON.stringify([...state.collapsed]));
+    renderSidebar();
+  } else if (d.startTemplate) startTemplate(d.startTemplate);
+  else if (d.editTemplate) openTemplateEditor(state.templates.find((x) => x.id === d.editTemplate));
+  else if (d.preset) openTemplateEditor(null, PRESETS[d.preset]);
+  else if (d.delTemplate) {
+    if (!confirm("למחוק את היומן המובנה? שיחות שכבר נוצרו ממנו יישמרו.")) return;
+    await api(`/api/templates/${d.delTemplate}`, { method: "DELETE" });
+    await loadState();
+    renderTemplates();
+  } else if (d.viewSource) viewSource(d.viewSource).catch((err) => toast(err.message, true));
+  else if (d.chatSource) openNewConversation(d.chatSource);
+  else if (d.delSource) {
+    if (!confirm("למחוק את המקור?")) return;
+    await api(`/api/sources/${d.delSource}`, { method: "DELETE" });
+    await loadState();
+    renderSources();
+  }
+});
+
+// ---------- boot ----------
+await loadState().catch((e) => toast(e.message, true));
+route();
