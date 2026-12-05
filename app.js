@@ -1,3 +1,5 @@
+import { api, sendMessage as streamReply, getApiKey, setApiKey, exportBackup, importBackup } from "./backend.js";
+
 // ---------- tiny helpers ----------
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -14,18 +16,6 @@ const state = {
   collapsed: new Set(JSON.parse(localStorage.getItem("collapsed") || "[]")),
   booksResult: null,
 };
-
-async function api(path, opts = {}) {
-  const init = { ...opts };
-  if (opts.body && !(opts.body instanceof FormData)) {
-    init.headers = { "Content-Type": "application/json" };
-    init.body = JSON.stringify(opts.body);
-  }
-  const res = await fetch(path, init);
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || "משהו השתבש");
-  return data;
-}
 
 function toast(msg, isError = false) {
   const t = $("#toast");
@@ -204,6 +194,12 @@ function renderHome() {
       <div class="big">📔</div>
       <h1>שלום, טוב שבאת</h1>
       <p class="lead">מקום שקט לכתוב, לחשוב ולשוחח - על בסיס הספרים והמקורות שבחרת.</p>
+      ${
+        getApiKey()
+          ? ""
+          : `<div class="card notice">🔑 כדי לשוחח עם המלווה צריך להגדיר פעם אחת מפתח API של Anthropic.
+             <button class="btn btn-sm btn-primary" data-action="settings">הגדרת מפתח</button></div>`
+      }
       <div class="welcome-actions">
         <button class="btn btn-primary" data-action="new-conversation">💬 שיחה חדשה</button>
         <button class="btn" data-go="#/templates">🗒️ בניית יומן מובנה</button>
@@ -298,8 +294,8 @@ function openAddSource() {
 
 async function viewSource(id) {
   const s = state.sources.find((x) => x.id === id);
-  if (s.type === "pdf") return window.open(`/api/sources/${id}/content`, "_blank");
-  const { text } = await api(`/api/sources/${id}/content`);
+  const { text, url } = await api(`/api/sources/${id}/content`);
+  if (url) return Object.assign(document.createElement("a"), { href: url, target: "_blank" }).click();
   openModal(`<h2>${esc(s.title)}</h2><div class="source-preview">${esc(text)}</div>
     <div class="modal-actions"><button class="btn" data-action="close-modal">סגירה</button></div>`, true);
 }
@@ -687,36 +683,13 @@ async function sendMessage({ opening = false, addSourceIds = [] } = {}) {
   let reply = "";
   let failed = null;
   try {
-    const res = await fetch(`/api/conversations/${conv.id}/messages`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text, addSourceIds }),
-    });
-    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || "שגיאה בשליחה");
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
     const bubble = $(".bubble", holder);
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      let idx;
-      while ((idx = buf.indexOf("\n\n")) >= 0) {
-        const chunk = buf.slice(0, idx);
-        buf = buf.slice(idx + 2);
-        const ev = chunk.match(/^event: (.+)$/m)?.[1];
-        const data = JSON.parse(chunk.match(/^data: (.+)$/m)?.[1] || "{}");
-        if (ev === "delta") {
-          reply += data.text;
-          bubble.innerHTML = md(reply);
-          const box = $("#messages");
-          if (box && box.scrollHeight - box.scrollTop - box.clientHeight < 160) scrollDown();
-        } else if (ev === "error") {
-          failed = data.error;
-        }
-      }
-    }
+    await streamReply(conv.id, { text, addSourceIds }, (delta) => {
+      reply += delta;
+      bubble.innerHTML = md(reply);
+      const box = $("#messages");
+      if (box && box.scrollHeight - box.scrollTop - box.clientHeight < 160) scrollDown();
+    });
   } catch (err) {
     failed = err.message;
   }
@@ -732,6 +705,7 @@ async function sendMessage({ opening = false, addSourceIds = [] } = {}) {
     input.value = text;
   }
   if (failed) toast(failed, true);
+  if (!getApiKey()) openSettings();
   state.streaming = false;
   $("#send").disabled = false;
   renderMessages();
@@ -856,6 +830,65 @@ function openConversationMenu() {
   });
 }
 
+// ---------- settings & backup ----------
+function openSettings() {
+  const key = getApiKey();
+  openModal(`
+    <h2>⚙️ הגדרות וגיבוי</h2>
+    <div class="field"><label>מפתח API של Anthropic</label>
+      <input class="input" id="sKey" type="password" dir="ltr" autocomplete="off" placeholder="sk-ant-..." value="${esc(key)}">
+      <span class="hint">יוצרים מפתח ב-console.anthropic.com תחת API Keys. המפתח נשמר רק בדפדפן הזה, במכשיר הזה, ונשלח ישירות ל-Anthropic. כדאי להגדיר לו מגבלת הוצאה בקונסול.</span></div>
+    <div class="modal-actions" style="margin-top:0">
+      <button class="btn btn-primary" id="sSave">שמירת מפתח</button>
+      ${key ? `<button class="btn btn-danger" id="sClear">מחיקת המפתח מהמכשיר</button>` : ""}
+    </div>
+    <hr style="border:0;border-top:1px solid var(--line);margin:22px 0 16px">
+    <div class="field"><label>גיבוי ושחזור</label>
+      <span class="hint">כל היומנים, השיחות והמקורות שמורים בדפדפן הזה בלבד. כדאי לגבות מדי פעם, ובעזרת הקובץ אפשר גם להעביר הכול למכשיר אחר.</span></div>
+    <div class="modal-actions" style="margin-top:0">
+      <button class="btn" id="sExport">⬇ הורדת גיבוי</button>
+      <label class="btn">⬆ שחזור מגיבוי<input type="file" id="sImport" accept=".json,application/json" hidden></label>
+    </div>`);
+  $("#sSave").addEventListener("click", () => {
+    const v = $("#sKey").value.trim();
+    if (!v) return toast("הדביקו מפתח", true);
+    setApiKey(v);
+    closeModal();
+    toast("המפתח נשמר");
+    if (!location.hash || location.hash === "#/") renderHome();
+  });
+  $("#sClear")?.addEventListener("click", () => {
+    setApiKey("");
+    closeModal();
+    toast("המפתח נמחק מהמכשיר");
+    if (!location.hash || location.hash === "#/") renderHome();
+  });
+  $("#sExport").addEventListener("click", async () => {
+    const blob = new Blob([await exportBackup()], { type: "application/json" });
+    const a = Object.assign(document.createElement("a"), {
+      href: URL.createObjectURL(blob),
+      download: `journal-backup-${new Date().toISOString().slice(0, 10)}.json`,
+    });
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+  $("#sImport").addEventListener("change", async (e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    if (!confirm("השחזור יחליף את כל המידע הנוכחי בדפדפן הזה. להמשיך?")) return;
+    try {
+      await importBackup(await f.text());
+      closeModal();
+      await loadState();
+      location.hash = "#/";
+      route();
+      toast("הגיבוי שוחזר");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+}
+
 // ---------- books page ----------
 function renderBooks() {
   const scopeFolder = state.booksScope || null;
@@ -941,6 +974,9 @@ document.addEventListener("click", async (e) => {
       return openNewConversation();
     case "new-folder":
       return openFolderEditor();
+    case "settings":
+      closeSidebar();
+      return openSettings();
     case "add-source":
       return openAddSource();
     case "new-template":

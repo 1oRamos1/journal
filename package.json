@@ -1,19 +1,19 @@
 {
   "name": "journal",
   "version": "1.0.0",
-  "description": "יומן אישי עם מקורות ושיחות עם Claude",
+  "description": "יומן אישי עם מקורות ושיחות עם Claude - אתר סטטי שרץ בדפדפן",
   "type": "module",
-  "main": "server.js",
   "scripts": {
-    "start": "node server.js",
-    "dev": "node --watch server.js"
+    "build:vendor": "esbuild scripts/sdk-entry.js --bundle --format=esm --minify --platform=browser --outfile=vendor/anthropic.js",
+    "start": "python3 -m http.server 8080"
   },
   "engines": {
     "node": ">=20"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^1.17.0",
-    "express": "^4.21.2",
-    "multer": "^1.4.5-lts.1"
+    "@anthropic-ai/sdk": "^1.17.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
   }
 }

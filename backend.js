@@ -1,0 +1,533 @@
+// Runs entirely in the browser: data lives in IndexedDB on this device,
+// and Claude is called directly with the user's own API key.
+import Anthropic from "./vendor/anthropic.js";
+
+const MODEL = "claude-opus-5-5";
+// On a safety-classifier refusal, the API re-runs the request on a fallback model.
+const FALLBACK_BETA = "server-side-fallback-2026-07-01";
+const KEY_STORAGE = "anthropic_api_key";
+
+// ---------- settings ----------
+
+export const getApiKey = () => localStorage.getItem(KEY_STORAGE) || "";
+export const setApiKey = (k) => (k ? localStorage.setItem(KEY_STORAGE, k.trim()) : localStorage.removeItem(KEY_STORAGE));
+
+function client() {
+  const apiKey = getApiKey();
+  if (!apiKey) throw new Error("צריך להגדיר מפתח API של Anthropic בהגדרות (⚙️).");
+  return new Anthropic({
+    apiKey,
+    dangerouslyAllowBrowser: true, // the key belongs to the person using this page and stays on their device
+    ...(localStorage.getItem("anthropic_base_url") ? { baseURL: localStorage.getItem("anthropic_base_url") } : {}),
+  });
+}
+
+// ---------- IndexedDB ----------
+
+const dbPromise = new Promise((resolve, reject) => {
+  const req = indexedDB.open("journal", 1);
+  req.onupgradeneeded = () => {
+    req.result.createObjectStore("state");
+    req.result.createObjectStore("files");
+  };
+  req.onsuccess = () => resolve(req.result);
+  req.onerror = () => reject(req.error);
+});
+
+async function idb(store, mode, fn) {
+  const database = await dbPromise;
+  return new Promise((resolve, reject) => {
+    const tx = database.transaction(store, mode);
+    const req = fn(tx.objectStore(store));
+    tx.oncomplete = () => resolve(req?.result);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error("שמירה נכשלה (ייתכן שאין מספיק מקום בדפדפן)"));
+  });
+}
+
+const emptyDb = () => ({ sources: [], folders: [], templates: [], conversations: [] });
+let db = { ...emptyDb(), ...((await idb("state", "readonly", (s) => s.get("db"))) || {}) };
+
+let saveChain = Promise.resolve();
+function save() {
+  const snapshot = structuredClone(db);
+  saveChain = saveChain.then(() => idb("state", "readwrite", (s) => s.put(snapshot, "db")));
+  return saveChain;
+}
+const putFile = (fid, data) => idb("files", "readwrite", (s) => s.put(data, fid));
+const getFile = (fid) => idb("files", "readonly", (s) => s.get(fid));
+const delFile = (fid) => idb("files", "readwrite", (s) => s.delete(fid));
+
+const id = () => crypto.randomUUID();
+const now = () => new Date().toISOString();
+const find = (list, itemId) => db[list].find((x) => x.id === itemId);
+
+class HttpError extends Error {}
+const fail = (msg) => {
+  throw new HttpError(msg);
+};
+
+// ---------- prompts ----------
+
+const BASE_SYSTEM = `את/ה מלווה רגשי/ת חם/ה ומקצועי/ת שמתפקד/ת כמעין פסיכולוג/ית אישי/ת בתוך אפליקציית יומן.
+המשתמש/ת כותב/ת בעברית; ענה/י תמיד בעברית טבעית, חמה ולא שיפוטית.
+
+דרך העבודה:
+- הקשב/י באמת. שקף/י רגשות ומחשבות לפני שמציעים כיוון.
+- שאל/י שאלה פתוחה אחת או שתיים בכל פעם, לא רשימה של שאלות.
+- התבסס/י על המקורות שהמשתמש/ת צירף/ה לשיחה: השתמש/י ברעיונות, בכלים ובשפה שלהם, וציין/י בעדינות מאיזה מקור הרעיון מגיע כשזה מועיל ("כמו שכתוב ב...").
+- אם אין מקורות, או שהמקורות לא מכסים את הנושא, אפשר להיעזר בידע כללי מבוסס בפסיכולוגיה - ואמור/י זאת.
+- שמור/י על תשובות ממוקדות וקריאות; לא הרצאות ארוכות.
+- את/ה לא מחליף/ה טיפול מקצועי. אם עולים סימנים לסכנה עצמית, פגיעה באחרים או מצוקה חריפה - הגב/י בחום, עודד/י פנייה מיידית לגורם מקצועי, וציין/י את קווי החירום בישראל: ער"ן 1201, סה"ר (sahar.org.il), מד"א 101.`;
+
+function journalSystem(template) {
+  const kindText =
+    template.kind === "tasks"
+      ? "זוהי שיחת מעקב משימות. עזור/י למשתמש/ת לעבור על המשימות, להבין מה התקדם, מה תקוע ולמה, ולקבוע צעדים קטנים וברורים להמשך."
+      : "זוהי כתיבת יומן מובנה. עזור/י למשתמש/ת לעבור על השאלות ולהעמיק בתשובות.";
+  const questions = template.questions.map((q, i) => `${i + 1}. ${q}`).join("\n");
+  return `${BASE_SYSTEM}
+
+## מבנה השיחה: "${template.name}"
+${kindText}
+
+השאלות, לפי הסדר:
+${questions}
+
+כללים למבנה:
+- פתח/י בברכה קצרה ושאל/י את השאלה הראשונה.
+- שאל/י שאלה אחת בכל פעם. אחרי כל תשובה הגב/י בקצרה (שיקוף, תובנה או שאלת העמקה אחת אם באמת צריך) ואז עבור/י לשאלה הבאה.
+- אם המשתמש/ת רוצה לדלג או לשנות סדר - זה בסדר.
+- בסוף כל השאלות, תן/י סיכום קצר וחם של מה שעלה והצע/י נקודה אחת לקחת להמשך היום.${
+    template.instructions ? `\n\nהנחיות נוספות מהמשתמש/ת:\n${template.instructions}` : ""
+  }`;
+}
+
+function toBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+function fromBase64(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes.buffer;
+}
+
+async function documentBlocks(sourceIds) {
+  const blocks = [];
+  for (const sid of sourceIds) {
+    const src = find("sources", sid);
+    if (!src) continue;
+    const data = await getFile(src.id);
+    if (data == null) continue;
+    blocks.push(
+      src.type === "pdf"
+        ? { type: "document", source: { type: "base64", media_type: "application/pdf", data: toBase64(data) }, title: src.title }
+        : { type: "document", source: { type: "text", media_type: "text/plain", data }, title: src.title }
+    );
+  }
+  if (blocks.length) blocks[blocks.length - 1].cache_control = { type: "ephemeral" };
+  return blocks;
+}
+
+// History is append-only and replayed as text: the system prompt is frozen per
+// conversation and sources are attached to the first user turn, so the
+// cached prefix stays stable from turn to turn.
+async function buildMessages(conv) {
+  const messages = [];
+  let docsAttached = false;
+  for (const m of conv.messages) {
+    if (m.role === "user") {
+      const content = [];
+      if (!docsAttached) {
+        content.push(...(await documentBlocks(conv.sourceIds)));
+        docsAttached = true;
+      }
+      if (m.addedSourceIds?.length) content.push(...(await documentBlocks(m.addedSourceIds)));
+      content.push({ type: "text", text: m.content });
+      messages.push({ role: "user", content });
+    } else {
+      messages.push({ role: "assistant", content: m.content || "…" });
+    }
+  }
+  return messages;
+}
+
+function transcript(conv) {
+  return conv.messages
+    .filter((m) => !m.hidden)
+    .map((m) => `${m.role === "user" ? "אני" : "המלווה"}: ${m.content}`)
+    .join("\n\n");
+}
+
+const textOf = (message) =>
+  message.content
+    .filter((b) => b.type === "text")
+    .map((b) => b.text)
+    .join("");
+
+function apiErrorMessage(err) {
+  if (err instanceof HttpError) return err.message;
+  if (err instanceof Anthropic.AuthenticationError) return "מפתח ה-API של Anthropic לא תקין. בדקו אותו בהגדרות (⚙️).";
+  if (err instanceof Anthropic.PermissionDeniedError) return "למפתח ה-API אין הרשאה לבקשה הזו.";
+  if (err instanceof Anthropic.RateLimitError) return "יותר מדי בקשות כרגע. נסו שוב בעוד רגע.";
+  if (err instanceof Anthropic.BadRequestError) return "הבקשה נדחתה: " + err.message;
+  if (err instanceof Anthropic.APIConnectionError) return "אין חיבור ל-Anthropic. בדקו את החיבור לאינטרנט.";
+  if (err instanceof Anthropic.APIError) return `שגיאת API (${err.status}): ${err.message}`;
+  return err?.message || "שגיאה לא צפויה";
+}
+
+async function oneShot({ system, content, effort = "medium" }) {
+  const stream = client().beta.messages.stream({
+    model: MODEL,
+    max_tokens: 64000,
+    betas: [FALLBACK_BETA],
+    fallbacks: "default",
+    thinking: { type: "adaptive" },
+    output_config: { effort },
+    system,
+    messages: [{ role: "user", content }],
+  });
+  const message = await stream.finalMessage();
+  if (message.stop_reason === "refusal") fail("הבקשה נדחתה על ידי המודל. נסו לנסח אחרת.");
+  return textOf(message);
+}
+
+// ---------- handlers (same routes the UI used with the old server) ----------
+
+function cleanTemplate(body) {
+  return {
+    name: body.name?.trim(),
+    kind: body.kind === "tasks" ? "tasks" : "journal",
+    questions: (body.questions || []).map((q) => q.trim()).filter(Boolean),
+    sourceIds: (body.sourceIds || []).filter((s) => find("sources", s)),
+    instructions: body.instructions?.trim() || "",
+    folderId: body.folderId || null,
+    icon: body.icon || (body.kind === "tasks" ? "✅" : "📔"),
+  };
+}
+
+const routes = [
+  ["GET", /^\/api\/state$/, () => ({
+    sources: db.sources,
+    folders: db.folders,
+    templates: db.templates,
+    conversations: db.conversations.map(({ messages, ...c }) => ({
+      ...c,
+      messageCount: messages.filter((m) => !m.hidden).length,
+    })),
+  })],
+
+  ["POST", /^\/api\/sources$/, async (_, fd) => {
+    const src = { id: id(), createdAt: now() };
+    const file = fd.get("file");
+    const title = (fd.get("title") || "").trim();
+    if (file && file.size) {
+      if (file.size > 30 * 1024 * 1024) fail("הקובץ גדול מדי (עד 30MB)");
+      const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
+      src.type = isPdf ? "pdf" : "text";
+      src.title = title || file.name.replace(/\.[^.]+$/, "");
+      await putFile(src.id, isPdf ? await file.arrayBuffer() : await file.text());
+      src.size = file.size;
+    } else {
+      const text = (fd.get("text") || "").trim();
+      if (!text) fail("חסר תוכן למקור");
+      src.type = "text";
+      src.title = title || text.slice(0, 40);
+      await putFile(src.id, text);
+      src.size = new Blob([text]).size;
+    }
+    src.description = (fd.get("description") || "").trim();
+    db.sources.push(src);
+    await save();
+    return src;
+  }],
+
+  ["GET", /^\/api\/sources\/([^/]+)\/content$/, async ([sid]) => {
+    const src = find("sources", sid) || fail("המקור לא נמצא");
+    const data = await getFile(sid);
+    if (src.type === "pdf") return { url: URL.createObjectURL(new Blob([data], { type: "application/pdf" })) };
+    return { text: data };
+  }],
+
+  ["DELETE", /^\/api\/sources\/([^/]+)$/, async ([sid]) => {
+    const src = find("sources", sid) || fail("המקור לא נמצא");
+    const inUse = db.conversations.some(
+      (c) => c.sourceIds.includes(sid) || c.messages.some((m) => m.addedSourceIds?.includes(sid))
+    );
+    if (inUse) {
+      // Conversations replay their sources on every turn, so keep the file
+      // and only hide the source from the library.
+      src.archived = true;
+    } else {
+      db.sources = db.sources.filter((s) => s.id !== sid);
+      await delFile(sid);
+    }
+    db.templates.forEach((t) => (t.sourceIds = t.sourceIds.filter((s) => s !== sid)));
+    await save();
+    return { ok: true };
+  }],
+
+  ["POST", /^\/api\/folders$/, async (_, body) => {
+    const name = body.name?.trim() || fail("חסר שם לתיקייה");
+    const folder = { id: id(), name, icon: body.icon || "📁", createdAt: now() };
+    db.folders.push(folder);
+    await save();
+    return folder;
+  }],
+
+  ["PATCH", /^\/api\/folders\/([^/]+)$/, async ([fid], body) => {
+    const folder = find("folders", fid) || fail("התיקייה לא נמצאה");
+    if (body.name?.trim()) folder.name = body.name.trim();
+    if (body.icon) folder.icon = body.icon;
+    await save();
+    return folder;
+  }],
+
+  ["DELETE", /^\/api\/folders\/([^/]+)$/, async ([fid]) => {
+    db.folders = db.folders.filter((f) => f.id !== fid);
+    db.conversations.forEach((c) => {
+      if (c.folderId === fid) c.folderId = null;
+    });
+    await save();
+    return { ok: true };
+  }],
+
+  ["POST", /^\/api\/templates$/, async (_, body) => {
+    const t = cleanTemplate(body);
+    if (!t.name || !t.questions.length) fail("צריך שם ולפחות שאלה אחת");
+    const template = { id: id(), createdAt: now(), ...t };
+    db.templates.push(template);
+    await save();
+    return template;
+  }],
+
+  ["PUT", /^\/api\/templates\/([^/]+)$/, async ([tid], body) => {
+    const template = find("templates", tid) || fail("היומן לא נמצא");
+    const t = cleanTemplate(body);
+    if (!t.name || !t.questions.length) fail("צריך שם ולפחות שאלה אחת");
+    Object.assign(template, t);
+    await save();
+    return template;
+  }],
+
+  ["DELETE", /^\/api\/templates\/([^/]+)$/, async ([tid]) => {
+    db.templates = db.templates.filter((t) => t.id !== tid);
+    await save();
+    return { ok: true };
+  }],
+
+  ["POST", /^\/api\/conversations$/, async (_, body) => {
+    const template = body.templateId ? find("templates", body.templateId) : null;
+    const sourceIds = (body.sourceIds || template?.sourceIds || []).filter((s) => find("sources", s));
+    const date = new Date().toLocaleDateString("he-IL");
+    const conv = {
+      id: id(),
+      title: body.title?.trim() || (template ? `${template.name} · ${date}` : `שיחה חדשה · ${date}`),
+      folderId: body.folderId ?? template?.folderId ?? null,
+      sourceIds,
+      templateId: template?.id || null,
+      // Frozen at creation so later template edits don't rewrite this conversation's prompt.
+      system: template ? journalSystem(template) : BASE_SYSTEM,
+      createdAt: now(),
+      updatedAt: now(),
+      messages: [],
+      summary: null,
+      recommendations: null,
+    };
+    if (template) conv.messages.push({ role: "user", content: "בוא/י נתחיל.", hidden: true, ts: now() });
+    db.conversations.push(conv);
+    await save();
+    return structuredClone(conv);
+  }],
+
+  ["GET", /^\/api\/conversations\/([^/]+)$/, ([cid]) => structuredClone(find("conversations", cid) || fail("השיחה לא נמצאה"))],
+
+  ["PATCH", /^\/api\/conversations\/([^/]+)$/, async ([cid], body) => {
+    const conv = find("conversations", cid) || fail("השיחה לא נמצאה");
+    if (body.title?.trim()) conv.title = body.title.trim();
+    if ("folderId" in body) conv.folderId = body.folderId || null;
+    if ("pinned" in body) conv.pinned = !!body.pinned;
+    await save();
+    return { ok: true };
+  }],
+
+  ["DELETE", /^\/api\/conversations\/([^/]+)$/, async ([cid]) => {
+    db.conversations = db.conversations.filter((c) => c.id !== cid);
+    await save();
+    return { ok: true };
+  }],
+
+  ["POST", /^\/api\/conversations\/([^/]+)\/summary$/, async ([cid]) => {
+    const conv = find("conversations", cid) || fail("השיחה לא נמצאה");
+    if (!conv.messages.some((m) => m.role === "assistant")) fail("אין עדיין מספיק תוכן לסיכום");
+    const text = await oneShot({
+      system:
+        "את/ה עוזר/ת שמסכם/ת שיחות יומן ושיחות רגשיות בעברית, בחום, בדיוק ובלי להמציא. כתוב/כתבי ב-Markdown פשוט (כותרות ##, רשימות -, הדגשה **).",
+      content: `סכם/י את השיחה הבאה במבנה הזה בדיוק:
+
+## סיכום השיחה
+פסקה קצרה (3-5 משפטים) על מה דובר.
+
+## נקודות מרכזיות
+רשימת נקודות.
+
+## מסקנות
+רשימת נקודות - מה הוחלט או הובן.
+
+## הארות ותובנות חשובות
+רשימת נקודות - רגעי הבנה, דפוסים שזוהו, משפטים שכדאי לזכור.
+
+## צעדים להמשך
+רשימה קצרה של צעדים מעשיים, אם עלו. אם לא עלו - כתוב/כתבי "לא עלו צעדים מוגדרים".
+
+<שיחה>
+${transcript(conv)}
+</שיחה>`,
+    });
+    conv.summary = { text, createdAt: now() };
+    await save();
+    return conv.summary;
+  }],
+
+  ["POST", /^\/api\/recommendations$/, async (_, body) => {
+    const { conversationId, folderId, extra } = body;
+    let convs;
+    if (conversationId) convs = [find("conversations", conversationId)].filter(Boolean);
+    else if (folderId) convs = db.conversations.filter((c) => c.folderId === folderId);
+    else convs = db.conversations;
+    convs = convs.filter((c) => c.messages.some((m) => m.role === "assistant"));
+    if (!convs.length) fail("אין עדיין שיחות להמליץ על פיהן");
+
+    // Use summaries where they exist; otherwise the (recent part of the) transcript.
+    const material = convs
+      .slice(-25)
+      .map((c) => `### ${c.title}\n${c.summary?.text || transcript(c).slice(-12000)}`)
+      .join("\n\n");
+    const readSources = db.sources.map((s) => s.title).join(", ");
+
+    const text = await oneShot({
+      system:
+        "את/ה ספרן/ית ומלווה רגשי/ת שממליץ/ה על ספרים בעברית. המלץ/י רק על ספרים אמיתיים שאת/ה בטוח/ה בקיומם, עם שם המחבר/ת הנכון. כתוב/כתבי ב-Markdown פשוט.",
+      content: `על סמך הנושאים שעלו בשיחות היומן הבאות, המלץ/י על 5-7 ספרים שיכולים לעזור ולהעמיק.
+
+לכל ספר:
+### שם הספר - שם המחבר/ת
+- **למה זה מתאים:** קישור ישיר לנושא שעלה בשיחות.
+- **מה תקבלו ממנו:** משפט או שניים.
+- **זמין בעברית:** כן / לא / לא בטוח.
+
+פתח/י בשורה אחת שמתארת את הנושאים המרכזיים שזיהית. אל תמליץ/י על ספרים שכבר נמצאים ברשימת המקורות: ${readSources || "(אין)"}.
+${extra ? `\nבקשה נוספת מהמשתמש/ת: ${extra}` : ""}
+
+<שיחות>
+${material}
+</שיחות>`,
+    });
+    const rec = { text, createdAt: now() };
+    if (conversationId) {
+      find("conversations", conversationId).recommendations = rec;
+      await save();
+    }
+    return rec;
+  }],
+];
+
+export async function api(path, opts = {}) {
+  const method = opts.method || "GET";
+  for (const [m, re, handler] of routes) {
+    const match = m === method && path.match(re);
+    if (match) {
+      try {
+        return await handler(match.slice(1), opts.body || {});
+      } catch (err) {
+        console.error(err);
+        throw new Error(apiErrorMessage(err));
+      }
+    }
+  }
+  throw new Error("נתיב לא מוכר: " + path);
+}
+
+// Send a message (or run the opening turn of a structured journal), streaming text to onDelta.
+export async function sendMessage(cid, { text = "", addSourceIds = [] }, onDelta) {
+  const conv = find("conversations", cid);
+  if (!conv) throw new Error("השיחה לא נמצאה");
+  text = text.trim();
+  const addSources = addSourceIds.filter((s) => find("sources", s) && !conv.sourceIds.includes(s));
+  if (text) {
+    const msg = { role: "user", content: text, ts: now() };
+    if (addSources.length) {
+      msg.addedSourceIds = addSources;
+      conv.sourceIds.push(...addSources);
+    }
+    conv.messages.push(msg);
+  } else if (conv.messages.at(-1)?.role !== "user") {
+    throw new Error("הודעה ריקה");
+  }
+
+  let reply = "";
+  let error = null;
+  try {
+    const stream = client().beta.messages.stream({
+      model: MODEL,
+      max_tokens: 64000,
+      betas: [FALLBACK_BETA],
+      fallbacks: "default",
+      thinking: { type: "adaptive" },
+      output_config: { effort: "medium" },
+      cache_control: { type: "ephemeral" },
+      system: conv.system,
+      messages: await buildMessages(conv),
+    });
+    stream.on("text", (delta) => {
+      reply += delta;
+      onDelta(delta);
+    });
+    const final = await stream.finalMessage();
+    if (final.stop_reason === "refusal" && !reply) {
+      reply = "אני לא יכול/ה להשיב על זה בצורה הזו. אפשר לנסח מחדש?";
+      onDelta(reply);
+    }
+  } catch (err) {
+    console.error(err);
+    error = apiErrorMessage(err);
+  }
+
+  if (reply) {
+    conv.messages.push({ role: "assistant", content: reply, ts: now() });
+  } else if (text) {
+    // Nothing came back: drop the user turn so the history stays well-formed.
+    conv.messages.pop();
+    if (addSources.length) conv.sourceIds = conv.sourceIds.filter((s) => !addSources.includes(s));
+  }
+  conv.updatedAt = now();
+  await save();
+  if (error) throw new Error(error);
+  return reply;
+}
+
+// ---------- backup ----------
+
+export async function exportBackup() {
+  const files = {};
+  for (const s of db.sources) {
+    const data = await getFile(s.id);
+    if (data == null) continue;
+    files[s.id] = s.type === "pdf" ? { b64: toBase64(data) } : { text: data };
+  }
+  return JSON.stringify({ app: "journal", version: 1, exportedAt: now(), db, files });
+}
+
+export async function importBackup(json) {
+  const data = JSON.parse(json);
+  if (data.app !== "journal" || !data.db) throw new Error("זה לא קובץ גיבוי של היומן");
+  for (const [fid, f] of Object.entries(data.files || {})) {
+    await putFile(fid, f.b64 != null ? fromBase64(f.b64) : f.text);
+  }
+  db = { ...emptyDb(), ...data.db };
+  await save();
+}
