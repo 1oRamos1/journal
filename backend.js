@@ -512,22 +512,88 @@ export async function sendMessage(cid, { text = "", addSourceIds = [] }, onDelta
 
 // ---------- backup ----------
 
-export async function exportBackup() {
+async function gzip(text) {
+  const blob = new Blob([text], { type: "application/json" });
+  if (typeof CompressionStream === "undefined") return { blob, gz: false };
+  const stream = blob.stream().pipeThrough(new CompressionStream("gzip"));
+  return { blob: await new Response(stream).blob(), gz: true };
+}
+
+async function readPackFile(file) {
+  const head = new Uint8Array(await file.slice(0, 2).arrayBuffer());
+  if (head[0] === 0x1f && head[1] === 0x8b) {
+    if (typeof DecompressionStream === "undefined") throw new Error("הדפדפן לא תומך בקובץ דחוס. עדכנו את הדפדפן.");
+    return new Response(file.stream().pipeThrough(new DecompressionStream("gzip"))).text();
+  }
+  return file.text();
+}
+
+async function packFiles(sources) {
   const files = {};
-  for (const s of db.sources) {
+  for (const s of sources) {
     const data = await getFile(s.id);
     if (data == null) continue;
     files[s.id] = s.type === "pdf" ? { b64: toBase64(data) } : { text: data };
   }
-  return JSON.stringify({ app: "journal", version: 1, exportedAt: now(), db, files });
+  return files;
 }
 
-export async function importBackup(json) {
-  const data = JSON.parse(json);
-  if (data.app !== "journal" || !data.db) throw new Error("זה לא קובץ גיבוי של היומן");
-  for (const [fid, f] of Object.entries(data.files || {})) {
-    await putFile(fid, f.b64 != null ? fromBase64(f.b64) : f.text);
+// Full backup: everything on this device. Returns { blob, gz }.
+export async function exportBackup() {
+  const files = await packFiles(db.sources);
+  return gzip(JSON.stringify({ app: "journal", kind: "backup", version: 2, exportedAt: now(), db, files }));
+}
+
+// Sources only, for moving some of them to another device. Returns { blob, gz }.
+export async function exportSources(sourceIds) {
+  const sources = db.sources.filter((s) => sourceIds.includes(s.id));
+  const files = await packFiles(sources);
+  const meta = sources.map(({ archived, ...s }) => s);
+  return gzip(JSON.stringify({ app: "journal", kind: "sources", version: 2, exportedAt: now(), sources: meta, files }));
+}
+
+// Reads a backup or sources file. A sources file is added to what is here;
+// a full backup replaces everything (the caller confirms first).
+export async function readPack(file) {
+  let data;
+  try {
+    data = JSON.parse(await readPackFile(file));
+  } catch {
+    throw new Error("לא הצלחתי לקרוא את הקובץ. ודאו שזה קובץ שנשמר מהיומן.");
   }
+  if (data.app !== "journal") throw new Error("זה לא קובץ של היומן");
+  return data;
+}
+
+export async function applyPack(data) {
+  const putAll = async (ids) => {
+    for (const fid of ids) {
+      const f = data.files?.[fid];
+      if (f) await putFile(fid, f.b64 != null ? fromBase64(f.b64) : f.text);
+    }
+  };
+  if (data.kind === "sources") {
+    const fresh = (data.sources || []).filter((s) => data.files?.[s.id]);
+    const existing = new Map(db.sources.map((s) => [s.id, s]));
+    let added = 0;
+    let skipped = 0;
+    for (const s of fresh) {
+      const here = existing.get(s.id);
+      if (here && !here.archived) {
+        skipped++;
+        continue;
+      }
+      await putAll([s.id]);
+      if (here) here.archived = false;
+      else db.sources.push(s);
+      added++;
+    }
+    await save();
+    return { kind: "sources", added, skipped };
+  }
+  if (!data.db) throw new Error("קובץ הגיבוי פגום");
+  await putAll(Object.keys(data.files || {}));
   db = { ...emptyDb(), ...data.db };
   await save();
+  return { kind: "backup" };
 }

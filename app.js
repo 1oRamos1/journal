@@ -1,4 +1,4 @@
-import { api, sendMessage as streamReply, getApiKey, setApiKey, exportBackup, importBackup } from "./backend.js";
+import { api, sendMessage as streamReply, getApiKey, setApiKey, exportBackup, exportSources, readPack, applyPack } from "./backend.js";
 
 // ---------- tiny helpers ----------
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -229,7 +229,10 @@ function renderSources() {
     <div class="page">
       <div class="page-head">
         <div><h1>📚 מקורות</h1><p class="lead">הידע שעליו המלווה נשען. בוחרים אילו מקורות לכל שיחה או יומן.</p></div>
-        <button class="btn btn-primary" data-action="add-source">＋ הוספת מקור</button>
+        <span class="row" style="flex:0 0 auto;gap:6px">
+          <button class="btn" data-action="transfer-sources" title="העברת מקורות למכשיר אחר">📦 העברה</button>
+          <button class="btn btn-primary" data-action="add-source">＋ הוספת מקור</button>
+        </span>
       </div>
       ${
         list.length
@@ -858,13 +861,13 @@ function lastBackupText() {
 }
 
 // On a phone, the share sheet lets the file go straight to iCloud / Google Drive / Files.
-async function saveBackup() {
-  const name = `journal-backup-${new Date().toISOString().slice(0, 10)}.json`;
-  const file = new File([await exportBackup()], name, { type: "application/json" });
+async function shareOrDownload({ blob, gz }, baseName, title) {
+  const name = `${baseName}-${new Date().toISOString().slice(0, 10)}${gz ? ".gz" : ".json"}`;
+  const file = new File([blob], name, { type: gz ? "application/gzip" : "application/json" });
   const touch = matchMedia("(pointer: coarse)").matches;
   if (touch && navigator.canShare?.({ files: [file] })) {
     try {
-      await navigator.share({ files: [file], title: "גיבוי - היומן שלי" });
+      await navigator.share({ files: [file], title });
     } catch (err) {
       if (err.name === "AbortError") return false;
       throw err;
@@ -874,11 +877,82 @@ async function saveBackup() {
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 10000);
   }
+  return file.size;
+}
+
+async function saveBackup() {
+  const size = await shareOrDownload(await exportBackup(), "journal-backup", "גיבוי - היומן שלי");
+  if (!size) return false;
   localStorage.setItem("lastBackupAt", new Date().toISOString());
   localStorage.removeItem("backupSnoozeUntil");
   renderSidebar();
-  toast("הגיבוי נשמר");
+  toast(`הגיבוי נשמר (${fmtSize(size)})`);
   return true;
+}
+
+function openTransferSources() {
+  const list = activeSources();
+  if (!list.length) return toast("אין מקורות להעברה", true);
+  openModal(`
+    <h2>📦 העברת מקורות למכשיר אחר</h2>
+    <p class="card-meta" style="margin-top:-6px">בוחרים מקורות ושומרים אותם לקובץ. במכשיר השני פותחים את הקובץ דרך "פתיחת קובץ" בהגדרות, והמקורות <b>נוספים</b> למה שכבר יש שם בלי למחוק כלום.
+    אם הקובץ גדול מדי לשליחה, אפשר לחלק את המקורות לכמה קבצים.</p>
+    <div class="field">
+      <div class="row" style="align-items:center"><span class="label">מקורות</span>
+        <button class="btn btn-sm" id="tAll" style="flex:0 0 auto">בחירת הכל</button></div>
+      <div class="checklist" id="tList" style="max-height:320px">${list
+        .map((s) => `<label class="check"><input type="checkbox" value="${s.id}" data-size="${s.size || 0}"> ${s.type === "pdf" ? "📕" : "📄"} ${esc(s.title)}<span class="meta">${fmtSize(s.size)}</span></label>`)
+        .join("")}</div>
+      <span class="hint" id="tTotal">לא נבחרו מקורות</span>
+    </div>
+    <div class="modal-actions"><button class="btn btn-primary" id="tGo" disabled>⬇ שמירת קובץ מקורות</button><button class="btn" data-action="close-modal">ביטול</button></div>`);
+  const update = () => {
+    const picked = $$("#tList input:checked");
+    const total = picked.reduce((n, i) => n + Number(i.dataset.size), 0);
+    $("#tTotal").textContent = picked.length ? `נבחרו ${picked.length} מקורות · בערך ${fmtSize(total)}` : "לא נבחרו מקורות";
+    $("#tGo").disabled = !picked.length;
+  };
+  $("#tList").addEventListener("change", update);
+  $("#tAll").addEventListener("click", () => {
+    const boxes = $$("#tList input");
+    const all = boxes.every((b) => b.checked);
+    boxes.forEach((b) => (b.checked = !all));
+    update();
+  });
+  $("#tGo").addEventListener("click", async (e) => {
+    const ids = $$("#tList input:checked").map((i) => i.value);
+    e.target.disabled = true;
+    e.target.innerHTML = '<span class="spinner"></span> מכין קובץ…';
+    try {
+      const size = await shareOrDownload(await exportSources(ids), "journal-sources", "מקורות - היומן שלי");
+      if (size) {
+        closeModal();
+        toast(`נשמר קובץ עם ${ids.length} מקורות (${fmtSize(size)})`);
+        return;
+      }
+    } catch (err) {
+      toast("השמירה נכשלה: " + err.message, true);
+    }
+    e.target.disabled = false;
+    e.target.textContent = "⬇ שמירת קובץ מקורות";
+  });
+}
+
+async function openPackFile(f) {
+  const data = await readPack(f);
+  if (data.kind !== "sources" && !confirm("זה גיבוי מלא. שחזור שלו יחליף את כל המידע שבמכשיר הזה. להמשיך?")) return;
+  const res = await applyPack(data);
+  closeModal();
+  await loadState();
+  if (res.kind === "sources") {
+    toast(res.added ? `נוספו ${res.added} מקורות${res.skipped ? ` (${res.skipped} כבר היו קיימים)` : ""}` : "כל המקורות בקובץ כבר קיימים כאן");
+    location.hash = "#/sources";
+    route();
+  } else {
+    location.hash = "#/";
+    route();
+    toast("הגיבוי שוחזר");
+  }
 }
 
 function openSettings() {
@@ -897,9 +971,11 @@ function openSettings() {
       <span class="hint">כל היומנים, השיחות והמקורות שמורים במכשיר הזה בלבד. כדאי לשמור גיבוי ב-iCloud או ב-Google Drive מדי פעם. בעזרת הקובץ אפשר גם להעביר הכול למכשיר אחר.</span>
       <span class="hint"><b>${lastBackupText()}</b></span></div>
     <div class="modal-actions" style="margin-top:0">
-      <button class="btn" id="sExport">⬇ שמירת גיבוי</button>
-      <label class="btn">⬆ שחזור מגיבוי<input type="file" id="sImport" accept=".json,application/json" hidden></label>
-    </div>`);
+      <button class="btn" id="sExport">⬇ שמירת גיבוי מלא</button>
+      <button class="btn" id="sTransfer">📦 העברת מקורות</button>
+      <label class="btn">⬆ פתיחת קובץ<input type="file" id="sImport" hidden></label>
+    </div>
+    <span class="hint" style="display:block;margin-top:8px">"פתיחת קובץ" מקבלת גם גיבוי מלא (מחליף את הכול) וגם קובץ מקורות (מוסיף בלי למחוק).</span>`);
   $("#sSave").addEventListener("click", () => {
     const v = $("#sKey").value.trim();
     if (!v) return toast("הדביקו מפתח", true);
@@ -921,17 +997,13 @@ function openSettings() {
       toast("הגיבוי נכשל: " + err.message, true);
     }
   });
+  $("#sTransfer").addEventListener("click", openTransferSources);
   $("#sImport").addEventListener("change", async (e) => {
     const f = e.target.files[0];
+    e.target.value = "";
     if (!f) return;
-    if (!confirm("השחזור יחליף את כל המידע הנוכחי בדפדפן הזה. להמשיך?")) return;
     try {
-      await importBackup(await f.text());
-      closeModal();
-      await loadState();
-      location.hash = "#/";
-      route();
-      toast("הגיבוי שוחזר");
+      await openPackFile(f);
     } catch (err) {
       toast(err.message, true);
     }
@@ -1037,6 +1109,8 @@ document.addEventListener("click", async (e) => {
       localStorage.setItem("backupSnoozeUntil", String(Date.now() + 3 * DAY));
       renderSidebar();
       return renderHome();
+    case "transfer-sources":
+      return openTransferSources();
     case "add-source":
       return openAddSource();
     case "new-template":
