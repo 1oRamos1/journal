@@ -261,10 +261,10 @@ function openAddSource() {
   openModal(`
     <h2>הוספת מקור</h2>
     <div class="field"><div class="seg" id="srcMode"><button class="on" data-mode="file">📎 קובץ</button><button data-mode="text">✍️ הדבקת טקסט</button></div></div>
-    <div class="field"><label>שם המקור</label><input class="input" id="srcTitle" placeholder="למשל: האדם מחפש משמעות - ויקטור פרנקל"></div>
-    <div class="field"><label>תיאור קצר (לא חובה)</label><input class="input" id="srcDesc" placeholder="על מה המקור ולמה הוא חשוב לי"></div>
-    <div class="field" id="srcFileField"><label>קובץ</label><input class="input" type="file" id="srcFile" accept=".pdf,.txt,.md,.markdown,.csv,.json,text/plain,application/pdf">
-      <span class="hint">PDF (עד 30MB), TXT או Markdown.</span></div>
+    <div class="field" id="srcFileField"><label>קבצים</label><input class="input" type="file" id="srcFile" multiple accept=".pdf,.txt,.md,.markdown,.csv,.json,text/plain,application/pdf">
+      <span class="hint" id="srcFileHint">PDF (עד 30MB), TXT או Markdown. אפשר לבחור כמה קבצים יחד - כל קובץ יהפוך למקור נפרד בשם שלו.</span></div>
+    <div class="field" id="srcTitleField"><label>שם המקור</label><input class="input" id="srcTitle" placeholder="למשל: האדם מחפש משמעות - ויקטור פרנקל"></div>
+    <div class="field" id="srcDescField"><label>תיאור קצר (לא חובה)</label><input class="input" id="srcDesc" placeholder="על מה המקור ולמה הוא חשוב לי"></div>
     <div class="field" id="srcTextField" hidden><label>תוכן</label><textarea class="textarea" id="srcText" rows="10" placeholder="הדביקו כאן את הטקסט…"></textarea></div>
     <div class="modal-actions"><button class="btn btn-primary" id="srcSave">שמירה</button><button class="btn" data-action="close-modal">ביטול</button></div>`);
   $$("#srcMode button").forEach((b) =>
@@ -273,14 +273,27 @@ function openAddSource() {
       $$("#srcMode button").forEach((x) => x.classList.toggle("on", x === b));
       $("#srcFileField").hidden = mode !== "file";
       $("#srcTextField").hidden = mode !== "text";
+      syncFields();
     })
   );
+  // With several files, each one is named after its file, so the name/description fields go away.
+  const syncFields = () => {
+    const many = mode === "file" && $("#srcFile").files.length > 1;
+    $("#srcTitleField").hidden = many;
+    $("#srcDescField").hidden = many;
+    $("#srcFileHint").textContent = many
+      ? `נבחרו ${$("#srcFile").files.length} קבצים - כל אחד יישמר כמקור בשם הקובץ.`
+      : "PDF (עד 30MB), TXT או Markdown. אפשר לבחור כמה קבצים יחד - כל קובץ יהפוך למקור נפרד בשם שלו.";
+  };
+  $("#srcFile").addEventListener("change", syncFields);
   $("#srcSave").addEventListener("click", async (e) => {
+    const files = [...$("#srcFile").files];
+    if (mode === "file" && files.length > 1) return addManySources(files, e.target);
     const fd = new FormData();
     fd.append("title", $("#srcTitle").value);
     fd.append("description", $("#srcDesc").value);
     if (mode === "file") {
-      const f = $("#srcFile").files[0];
+      const f = files[0];
       if (!f) return toast("בחרו קובץ", true);
       fd.append("file", f);
     } else {
@@ -301,6 +314,27 @@ function openAddSource() {
       e.target.textContent = "שמירה";
     }
   });
+}
+
+async function addManySources(files, button) {
+  button.disabled = true;
+  const failed = [];
+  for (const [i, f] of files.entries()) {
+    button.innerHTML = `<span class="spinner"></span> מוסיף ${i + 1} מתוך ${files.length}…`;
+    const fd = new FormData();
+    fd.append("file", f);
+    try {
+      await api("/api/sources", { method: "POST", body: fd });
+    } catch (err) {
+      failed.push(`${f.name}: ${err.message}`);
+    }
+  }
+  closeModal();
+  await loadState();
+  if (location.hash === "#/sources") renderSources();
+  const added = files.length - failed.length;
+  if (failed.length) toast(`נוספו ${added} מקורות. לא נוספו: ${failed.join(" · ")}`, true);
+  else toast(`נוספו ${added} מקורות`);
 }
 
 async function viewSource(id) {
@@ -860,28 +894,35 @@ function lastBackupText() {
   return `גיבוי אחרון: ${days === 0 ? "היום" : days === 1 ? "אתמול" : `לפני ${days} ימים`}.`;
 }
 
-// On a phone, the share sheet lets the file go straight to iCloud / Google Drive / Files.
-async function shareOrDownload({ blob, gz }, baseName, title) {
-  const name = `${baseName}-${new Date().toISOString().slice(0, 10)}${gz ? ".gz" : ".json"}`;
-  const file = new File([blob], name, { type: gz ? "application/gzip" : "application/json" });
+// On a phone, the share sheet lets the files go straight to iCloud / Google Drive / Files.
+// packs: [{ blob, gz, name }] - name without extension. Returns total bytes, or false if cancelled.
+async function shareOrDownload(packs, title) {
+  const files = packs.map(
+    ({ blob, gz, name }) => new File([blob], name + (gz ? ".gz" : ".json"), { type: gz ? "application/gzip" : "application/json" })
+  );
   const touch = matchMedia("(pointer: coarse)").matches;
-  if (touch && navigator.canShare?.({ files: [file] })) {
+  if (touch && navigator.canShare?.({ files })) {
     try {
-      await navigator.share({ files: [file], title });
+      await navigator.share({ files, title });
     } catch (err) {
       if (err.name === "AbortError") return false;
       throw err;
     }
   } else {
-    const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(file), download: name });
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    for (const [i, file] of files.entries()) {
+      if (i) await new Promise((r) => setTimeout(r, 400)); // browsers drop downloads fired back to back
+      const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(file), download: file.name });
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+    }
   }
-  return file.size;
+  return files.reduce((n, f) => n + f.size, 0);
 }
 
+const today = () => new Date().toISOString().slice(0, 10);
+
 async function saveBackup() {
-  const size = await shareOrDownload(await exportBackup(), "journal-backup", "גיבוי - היומן שלי");
+  const size = await shareOrDownload([{ ...(await exportBackup()), name: `journal-backup-${today()}` }], "גיבוי - היומן שלי");
   if (!size) return false;
   localStorage.setItem("lastBackupAt", new Date().toISOString());
   localStorage.removeItem("backupSnoozeUntil");
@@ -890,28 +931,54 @@ async function saveBackup() {
   return true;
 }
 
+// Keeps each transfer file small enough for mail / messaging apps.
+const PART_LIMIT = 15 * 1024 * 1024;
+
+function splitIntoParts(items) {
+  const parts = [];
+  let cur = [];
+  let size = 0;
+  for (const it of items) {
+    if (cur.length && size + it.size > PART_LIMIT) {
+      parts.push(cur);
+      cur = [];
+      size = 0;
+    }
+    cur.push(it.id);
+    size += it.size;
+  }
+  if (cur.length) parts.push(cur);
+  return parts;
+}
+
 function openTransferSources() {
   const list = activeSources();
   if (!list.length) return toast("אין מקורות להעברה", true);
   openModal(`
     <h2>📦 העברת מקורות למכשיר אחר</h2>
-    <p class="card-meta" style="margin-top:-6px">בוחרים מקורות ושומרים אותם לקובץ. במכשיר השני פותחים את הקובץ דרך "פתיחת קובץ" בהגדרות, והמקורות <b>נוספים</b> למה שכבר יש שם בלי למחוק כלום.
-    אם הקובץ גדול מדי לשליחה, אפשר לחלק את המקורות לכמה קבצים.</p>
+    <p class="card-meta" style="margin-top:-6px">כל המקורות כבר מסומנים - אפשר פשוט ללחוץ "שמירה". אם יש הרבה, הם יתחלקו אוטומטית לכמה קבצים קטנים.
+    במכשיר השני: "⚙️ הגדרות וגיבוי" ← "פתיחת קבצים", ובוחרים את כל הקבצים יחד. המקורות <b>נוספים</b> למה שכבר יש שם, בלי למחוק כלום.</p>
     <div class="field">
       <div class="row" style="align-items:center"><span class="label">מקורות</span>
-        <button class="btn btn-sm" id="tAll" style="flex:0 0 auto">בחירת הכל</button></div>
+        <button class="btn btn-sm" id="tAll" style="flex:0 0 auto">ניקוי הבחירה</button></div>
       <div class="checklist" id="tList" style="max-height:320px">${list
-        .map((s) => `<label class="check"><input type="checkbox" value="${s.id}" data-size="${s.size || 0}"> ${s.type === "pdf" ? "📕" : "📄"} ${esc(s.title)}<span class="meta">${fmtSize(s.size)}</span></label>`)
+        .map((s) => `<label class="check"><input type="checkbox" checked value="${s.id}" data-size="${s.size || 0}"> ${s.type === "pdf" ? "📕" : "📄"} ${esc(s.title)}<span class="meta">${fmtSize(s.size)}</span></label>`)
         .join("")}</div>
-      <span class="hint" id="tTotal">לא נבחרו מקורות</span>
+      <span class="hint" id="tTotal"></span>
     </div>
-    <div class="modal-actions"><button class="btn btn-primary" id="tGo" disabled>⬇ שמירת קובץ מקורות</button><button class="btn" data-action="close-modal">ביטול</button></div>`);
+    <div class="modal-actions"><button class="btn btn-primary" id="tGo">⬇ שמירה</button><button class="btn" data-action="close-modal">ביטול</button></div>`);
+  const picked = () => $$("#tList input:checked").map((i) => ({ id: i.value, size: Number(i.dataset.size) }));
   const update = () => {
-    const picked = $$("#tList input:checked");
-    const total = picked.reduce((n, i) => n + Number(i.dataset.size), 0);
-    $("#tTotal").textContent = picked.length ? `נבחרו ${picked.length} מקורות · בערך ${fmtSize(total)}` : "לא נבחרו מקורות";
-    $("#tGo").disabled = !picked.length;
+    const items = picked();
+    const boxes = $$("#tList input");
+    $("#tAll").textContent = boxes.every((b) => b.checked) ? "ניקוי הבחירה" : "בחירת הכל";
+    $("#tGo").disabled = !items.length;
+    if (!items.length) return ($("#tTotal").textContent = "לא נבחרו מקורות");
+    const total = items.reduce((n, i) => n + i.size, 0);
+    const parts = splitIntoParts(items).length;
+    $("#tTotal").textContent = `נבחרו ${items.length} מקורות · בערך ${fmtSize(total)}${parts > 1 ? ` · יישמרו ב-${parts} קבצים` : ""}`;
   };
+  update();
   $("#tList").addEventListener("change", update);
   $("#tAll").addEventListener("click", () => {
     const boxes = $$("#tList input");
@@ -920,39 +987,58 @@ function openTransferSources() {
     update();
   });
   $("#tGo").addEventListener("click", async (e) => {
-    const ids = $$("#tList input:checked").map((i) => i.value);
+    const items = picked();
+    const parts = splitIntoParts(items);
     e.target.disabled = true;
-    e.target.innerHTML = '<span class="spinner"></span> מכין קובץ…';
     try {
-      const size = await shareOrDownload(await exportSources(ids), "journal-sources", "מקורות - היומן שלי");
+      const packs = [];
+      for (const [i, ids] of parts.entries()) {
+        e.target.innerHTML = `<span class="spinner"></span> מכין ${parts.length > 1 ? `קובץ ${i + 1} מתוך ${parts.length}` : "קובץ"}…`;
+        const suffix = parts.length > 1 ? `-${i + 1}of${parts.length}` : "";
+        packs.push({ ...(await exportSources(ids)), name: `journal-sources-${today()}${suffix}` });
+      }
+      const size = await shareOrDownload(packs, "מקורות - היומן שלי");
       if (size) {
         closeModal();
-        toast(`נשמר קובץ עם ${ids.length} מקורות (${fmtSize(size)})`);
+        toast(`נשמרו ${items.length} מקורות ב-${packs.length > 1 ? `${packs.length} קבצים` : "קובץ אחד"} (${fmtSize(size)})`);
         return;
       }
     } catch (err) {
       toast("השמירה נכשלה: " + err.message, true);
     }
     e.target.disabled = false;
-    e.target.textContent = "⬇ שמירת קובץ מקורות";
+    e.target.textContent = "⬇ שמירה";
   });
 }
 
-async function openPackFile(f) {
-  const data = await readPack(f);
-  if (data.kind !== "sources" && !confirm("זה גיבוי מלא. שחזור שלו יחליף את כל המידע שבמכשיר הזה. להמשיך?")) return;
-  const res = await applyPack(data);
+async function openPackFiles(files) {
+  let added = 0;
+  let skipped = 0;
+  let restored = false;
+  const failed = [];
+  for (const f of files) {
+    try {
+      const data = await readPack(f);
+      if (data.kind !== "sources" && !confirm(`"${f.name}" הוא גיבוי מלא. שחזור שלו יחליף את כל המידע שבמכשיר הזה. להמשיך?`)) continue;
+      const res = await applyPack(data);
+      if (res.kind === "sources") {
+        added += res.added;
+        skipped += res.skipped;
+      } else restored = true;
+    } catch (err) {
+      failed.push(`${f.name}: ${err.message}`);
+    }
+  }
   closeModal();
   await loadState();
-  if (res.kind === "sources") {
-    toast(res.added ? `נוספו ${res.added} מקורות${res.skipped ? ` (${res.skipped} כבר היו קיימים)` : ""}` : "כל המקורות בקובץ כבר קיימים כאן");
-    location.hash = "#/sources";
-    route();
-  } else {
-    location.hash = "#/";
-    route();
-    toast("הגיבוי שוחזר");
-  }
+  const msgs = [];
+  if (restored) msgs.push("הגיבוי שוחזר");
+  if (added) msgs.push(`נוספו ${added} מקורות${skipped ? ` (${skipped} כבר היו קיימים)` : ""}`);
+  else if (skipped) msgs.push("כל המקורות כבר קיימים כאן");
+  if (failed.length) msgs.push("לא נפתחו: " + failed.join(" · "));
+  toast(msgs.join(". ") || "לא נוסף כלום", failed.length > 0);
+  location.hash = restored && !added ? "#/" : "#/sources";
+  route();
 }
 
 function openSettings() {
@@ -973,9 +1059,9 @@ function openSettings() {
     <div class="modal-actions" style="margin-top:0">
       <button class="btn" id="sExport">⬇ שמירת גיבוי מלא</button>
       <button class="btn" id="sTransfer">📦 העברת מקורות</button>
-      <label class="btn">⬆ פתיחת קובץ<input type="file" id="sImport" hidden></label>
+      <label class="btn">⬆ פתיחת קבצים<input type="file" id="sImport" multiple hidden></label>
     </div>
-    <span class="hint" style="display:block;margin-top:8px">"פתיחת קובץ" מקבלת גם גיבוי מלא (מחליף את הכול) וגם קובץ מקורות (מוסיף בלי למחוק).</span>`);
+    <span class="hint" style="display:block;margin-top:8px">ב"פתיחת קבצים" אפשר לבחור כמה קבצים יחד. קובץ מקורות מוסיף בלי למחוק; גיבוי מלא מחליף את הכול.</span>`);
   $("#sSave").addEventListener("click", () => {
     const v = $("#sKey").value.trim();
     if (!v) return toast("הדביקו מפתח", true);
@@ -999,14 +1085,9 @@ function openSettings() {
   });
   $("#sTransfer").addEventListener("click", openTransferSources);
   $("#sImport").addEventListener("change", async (e) => {
-    const f = e.target.files[0];
+    const files = [...e.target.files];
     e.target.value = "";
-    if (!f) return;
-    try {
-      await openPackFile(f);
-    } catch (err) {
-      toast(err.message, true);
-    }
+    if (files.length) await openPackFiles(files);
   });
 }
 
