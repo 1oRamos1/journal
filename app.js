@@ -264,9 +264,11 @@ function openAddSource() {
   let mode = "file";
   openModal(`
     <h2>הוספת מקור</h2>
-    <div class="field"><div class="seg" id="srcMode"><button class="on" data-mode="file">📎 קובץ</button><button data-mode="text">✍️ הדבקת טקסט</button></div></div>
+    <div class="field"><div class="seg" id="srcMode"><button class="on" data-mode="file">📎 קובץ</button><button data-mode="link">🔗 קישור</button><button data-mode="text">✍️ טקסט</button></div></div>
+    <div class="field" id="srcLinkField" hidden><label>קישור</label><input class="input" id="srcUrl" type="url" inputmode="url" dir="ltr" placeholder="https://…">
+      <span class="hint">קישור לקובץ PDF, לדף באינטרנט או לקובץ ב-Google Drive שפתוח לכל מי שיש לו את הקישור. ספרים שנקראים רק בתוך אתר (כמו Kindle או Google Books) אי אפשר.</span></div>
     <div class="field" id="srcFileField"><label>קבצים</label><input class="input" type="file" id="srcFile" multiple accept=".pdf,.docx,.zip,.txt,.md,.markdown,.csv,.json,text/plain,application/pdf,application/zip,application/vnd.openxmlformats-officedocument.wordprocessingml.document">
-      <span class="hint" id="srcFileHint">PDF (עד 30MB), TXT או Markdown. אפשר לבחור כמה קבצים יחד - כל קובץ יהפוך למקור נפרד בשם שלו.</span></div>
+      <span class="hint" id="srcFileHint">PDF (עד 30MB), Word, TXT או Markdown - או קובץ ZIP עם הרבה קבצים בפנים. אפשר לבחור כמה קבצים יחד; כל קובץ יהפוך למקור נפרד בשם שלו.</span></div>
     <div class="field" id="srcTitleField"><label>שם המקור</label><input class="input" id="srcTitle" placeholder="למשל: האדם מחפש משמעות - ויקטור פרנקל"></div>
     <div class="field" id="srcDescField"><label>תיאור קצר (לא חובה)</label><input class="input" id="srcDesc" placeholder="על מה המקור ולמה הוא חשוב לי"></div>
     <div class="field" id="srcTextField" hidden><label>תוכן</label><textarea class="textarea" id="srcText" rows="10" placeholder="הדביקו כאן את הטקסט…"></textarea></div>
@@ -277,6 +279,7 @@ function openAddSource() {
       $$("#srcMode button").forEach((x) => x.classList.toggle("on", x === b));
       $("#srcFileField").hidden = mode !== "file";
       $("#srcTextField").hidden = mode !== "text";
+      $("#srcLinkField").hidden = mode !== "link";
       syncFields();
     })
   );
@@ -374,12 +377,15 @@ function openAddSource() {
       const f = files[0];
       if (!f) return toast("בחרו קובץ", true);
       fd.append("file", f);
+    } else if (mode === "link") {
+      if (!$("#srcUrl").value.trim()) return toast("הדביקו קישור", true);
+      fd.append("url", $("#srcUrl").value.trim());
     } else {
       if (!$("#srcText").value.trim()) return toast("הדביקו טקסט", true);
       fd.append("text", $("#srcText").value);
     }
     e.target.disabled = true;
-    e.target.innerHTML = '<span class="spinner"></span> מעלה…';
+    e.target.innerHTML = mode === "link" ? '<span class="spinner"></span> פותח את הקישור…' : '<span class="spinner"></span> מעלה…';
     try {
       await api("/api/sources", { method: "POST", body: fd });
       closeModal();

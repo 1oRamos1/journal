@@ -162,6 +162,101 @@ ${questions}
   }`;
 }
 
+// ---------- sources from a link ----------
+
+// The page is read straight from the phone when the site allows it (free);
+// otherwise Claude's web fetch tool reads it, and the fetched document itself
+// (not a rewrite of it) becomes the source.
+async function fetchLink(raw) {
+  let url;
+  try {
+    url = new URL(/^https?:\/\//i.test(raw) ? raw : "https://" + raw).href;
+  } catch {
+    fail("הקישור לא תקין. העתיקו את הכתובת המלאה מהדפדפן.");
+  }
+  // Google Drive "view" links point at a viewer page; the file itself is here:
+  const drive = url.match(/drive\.google\.com\/file\/d\/([\w-]+)/);
+  if (drive) url = `https://drive.google.com/uc?export=download&id=${drive[1]}`;
+
+  const direct = await fetchDirect(url).catch(() => null);
+  if (direct) return { url, ...direct };
+  return { url, ...(await fetchWithClaude(url)) };
+}
+
+async function fetchDirect(url) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 20000);
+  try {
+    const res = await fetch(url, { signal: ctl.signal });
+    if (!res.ok) return null;
+    const buf = await res.arrayBuffer();
+    const type = res.headers.get("content-type") || "";
+    const head = new TextDecoder().decode(new Uint8Array(buf, 0, Math.min(5, buf.byteLength)));
+    if (head === "%PDF-" || type.includes("pdf")) {
+      if (buf.byteLength > 30 * 1024 * 1024) fail("הקובץ בקישור גדול מדי (המקסימום 30MB).");
+      return { type: "pdf", data: buf, title: niceTitle(decodeURIComponent(new URL(url).pathname.split("/").pop() || "")) };
+    }
+    const text = new TextDecoder().decode(buf);
+    if (type.includes("html") || /^\s*<(!doctype|html)/i.test(text)) return htmlToSource(text);
+    if (type.startsWith("text/") || type.includes("json")) return { type: "text", data: text, title: "" };
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function htmlToSource(html) {
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  doc.querySelectorAll("script,style,noscript,svg,nav,header,footer,form,iframe,aside").forEach((n) => n.remove());
+  const root = doc.querySelector("article") || doc.querySelector("main") || doc.body;
+  if (!root) return null;
+  root.querySelectorAll("p,div,li,br,h1,h2,h3,h4,h5,h6,tr,section,blockquote").forEach((n) => n.append("\n"));
+  const text = root.textContent.replace(/[ \t\u00a0]+/g, " ").replace(/\n\s*\n+/g, "\n\n").trim();
+  // Pages that build their text with scripts (or sit behind a login) come out nearly empty.
+  if (text.length < 500) return null;
+  return { type: "text", data: text, title: (doc.querySelector("title")?.textContent || "").trim() };
+}
+
+async function fetchWithClaude(url) {
+  const ask = (type) =>
+    client().messages.create({
+      model: MODEL,
+      max_tokens: 2000,
+      output_config: { effort: "low" },
+      tools: [{ type, name: "web_fetch", max_uses: 1, max_content_tokens: 400000 }],
+      messages: [{ role: "user", content: `Use web_fetch once to fetch this exact URL, then reply only "done".\n${url}` }],
+    });
+  let res;
+  try {
+    res = await ask("web_fetch_20250910");
+  } catch (err) {
+    if (err?.status !== 400) fail(`לא הצלחתי לפתוח את הקישור: ${err.message}`);
+    res = await ask("web_fetch_20260318").catch((e) => fail(`לא הצלחתי לפתוח את הקישור: ${e.message}`));
+  }
+  const result = res.content.find((b) => b.type === "web_fetch_tool_result")?.content;
+  if (!result) fail("לא הצלחתי לפתוח את הקישור. בדקו שהוא נפתח בדפדפן בלי התחברות.");
+  if (result.type === "web_fetch_tool_error") {
+    const why = {
+      url_not_accessible: "האתר לא מאפשר לקרוא את הדף (אולי צריך להתחבר אליו)",
+      unsupported_content_type: "סוג התוכן בקישור לא נתמך",
+      too_many_requests: "יותר מדי בקשות, נסו שוב בעוד דקה",
+      url_too_long: "הקישור ארוך מדי",
+    }[result.error_code] || result.error_code;
+    fail(`לא הצלחתי לפתוח את הקישור: ${why}.`);
+  }
+  const doc = result.content;
+  const source = doc?.source;
+  if (source?.media_type === "application/pdf" && source.data) {
+    const bin = atob(source.data);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return { type: "pdf", data: bytes.buffer, title: doc.title || "" };
+  }
+  const text = typeof source?.data === "string" ? source.data.trim() : "";
+  if (text.length < 200) fail("בקישור כמעט אין טקסט. אם זה ספר שנקרא רק בתוך אתר (כמו Google Books), צריך להוריד אותו כקובץ.");
+  return { type: "text", data: text, title: doc.title || "" };
+}
+
 // "Shadow%20Work%20Worksheet.pdf" -> "Shadow Work Worksheet"
 function niceTitle(fileName) {
   let t = fileName.split("/").pop().replace(/\.[^.]+$/, "");
@@ -328,6 +423,13 @@ const routes = [
         await putFile(src.id, new TextDecoder().decode(buf));
         src.size = file.size;
       }
+    } else if (fd.get("url")) {
+      const link = await fetchLink(String(fd.get("url")).trim());
+      src.type = link.type;
+      src.url = link.url;
+      src.title = title || link.title || link.url;
+      await putFile(src.id, link.data);
+      src.size = typeof link.data === "string" ? new Blob([link.data]).size : link.data.byteLength;
     } else if (file) {
       fail(`הקובץ "${file.name}" ריק. אם הוא ב-Google Drive, נסו להוריד אותו קודם לטלפון ולבחור משם.`);
     } else {
