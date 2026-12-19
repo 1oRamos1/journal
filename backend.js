@@ -284,12 +284,24 @@ const routes = [
     const file = fd.get("file");
     const title = (fd.get("title") || "").trim();
     if (file && file.size) {
-      if (file.size > 30 * 1024 * 1024) fail("הקובץ גדול מדי (עד 30MB)");
-      const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
+      if (file.size > 30 * 1024 * 1024) fail(`הקובץ גדול מדי (${(file.size / 1048576).toFixed(0)}MB, המקסימום 30MB)`);
+      let buf;
+      try {
+        buf = await file.arrayBuffer();
+      } catch {
+        fail("לא הצלחתי לקרוא את הקובץ. נסו לבחור אותו שוב, או להוריד אותו קודם לטלפון ולבחור משם.");
+      }
+      const head = new TextDecoder().decode(new Uint8Array(buf, 0, Math.min(5, buf.byteLength)));
+      const isPdf = head === "%PDF-" || file.type === "application/pdf" || /\.pdf$/i.test(file.name);
       src.type = isPdf ? "pdf" : "text";
       src.title = title || file.name.replace(/\.[^.]+$/, "");
-      await putFile(src.id, isPdf ? await file.arrayBuffer() : await file.text());
+      if (!isPdf && new Uint8Array(buf.slice(0, 4096)).includes(0)) {
+        fail("סוג הקובץ לא נתמך. אפשר להעלות PDF, TXT או Markdown.");
+      }
+      await putFile(src.id, isPdf ? buf : new TextDecoder().decode(buf));
       src.size = file.size;
+    } else if (file) {
+      fail(`הקובץ "${file.name}" ריק. אם הוא ב-Google Drive, נסו להוריד אותו קודם לטלפון ולבחור משם.`);
     } else {
       const text = (fd.get("text") || "").trim();
       if (!text) fail("חסר תוכן למקור");

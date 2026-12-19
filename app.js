@@ -22,8 +22,9 @@ function toast(msg, isError = false) {
   t.textContent = msg;
   t.className = "toast" + (isError ? " error" : "");
   t.hidden = false;
+  t.onclick = () => (t.hidden = true);
   clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => (t.hidden = true), 3200);
+  toast.timer = setTimeout(() => (t.hidden = true), isError ? 9000 : 3200);
 }
 
 const fmtDate = (iso) => {
@@ -276,19 +277,63 @@ function openAddSource() {
       syncFields();
     })
   );
+  // Files picked from Google Drive or iCloud on iPhone can turn unreadable if the
+  // page waits before reading them, so they are copied into memory right away.
+  let picked = [];
+  let unreadable = [];
+  let reading = null;
+  const DEFAULT_HINT = "PDF (עד 30MB), TXT או Markdown. אפשר לבחור כמה קבצים יחד - כל קובץ יהפוך למקור נפרד בשם שלו.";
   // With several files, each one is named after its file, so the name/description fields go away.
   const syncFields = () => {
-    const many = mode === "file" && $("#srcFile").files.length > 1;
+    const many = mode === "file" && picked.length > 1;
     $("#srcTitleField").hidden = many;
     $("#srcDescField").hidden = many;
-    $("#srcFileHint").textContent = many
-      ? `נבחרו ${$("#srcFile").files.length} קבצים - כל אחד יישמר כמקור בשם הקובץ.`
-      : "PDF (עד 30MB), TXT או Markdown. אפשר לבחור כמה קבצים יחד - כל קובץ יהפוך למקור נפרד בשם שלו.";
   };
-  $("#srcFile").addEventListener("change", syncFields);
+  $("#srcFile").addEventListener("change", (e) => {
+    const chosen = [...e.target.files];
+    const hint = $("#srcFileHint");
+    hint.style.color = "";
+    hint.textContent = chosen.length ? `קורא ${chosen.length > 1 ? `${chosen.length} קבצים` : "את הקובץ"}…` : DEFAULT_HINT;
+    reading = Promise.all(
+      chosen.map((f) =>
+        f.arrayBuffer().then(
+          (buf) => ({ file: new File([buf], f.name, { type: f.type }) }),
+          (err) => ({ name: f.name, err })
+        )
+      )
+    ).then((results) => {
+      picked = results.filter((r) => r.file).map((r) => r.file);
+      unreadable = results.filter((r) => r.err).map((r) => r.name);
+      const bad = results.filter((r) => r.err);
+      if (bad.length) {
+        hint.style.color = "var(--danger)";
+        hint.textContent =
+          `לא הצלחתי לקרוא: ${bad.map((b) => b.name).join(", ")}. ` +
+          "באייפון זה קורה לפעמים עם קבצים מ-Google Drive. נסו לבחור אותם שוב, או להוריד אותם קודם לטלפון (באפליקציית Drive: ⋯ ← פתח באמצעות ← שמור בקבצים) ולבחור משם.";
+        console.error(bad.map((b) => `${b.name}: ${b.err?.name} ${b.err?.message}`).join("\n"));
+      } else if (picked.length > 1) {
+        hint.textContent = `נבחרו ${picked.length} קבצים - כל אחד יישמר כמקור בשם הקובץ.`;
+      } else if (picked.length === 1) {
+        hint.textContent = `נבחר: ${picked[0].name} (${fmtSize(picked[0].size)})`;
+      } else {
+        hint.textContent = DEFAULT_HINT;
+      }
+      syncFields();
+    });
+  });
   $("#srcSave").addEventListener("click", async (e) => {
-    const files = [...$("#srcFile").files];
-    if (mode === "file" && files.length > 1) return addManySources(files, e.target);
+    if (mode === "file" && reading) {
+      e.target.disabled = true;
+      e.target.innerHTML = '<span class="spinner"></span> קורא קבצים…';
+      await reading;
+      e.target.disabled = false;
+      e.target.textContent = "שמירה";
+    }
+    const files = picked;
+    if (mode === "file" && !files.length && unreadable.length) {
+      return toast(`לא הצלחתי לקרוא את ${unreadable.join(", ")}. נסו לבחור שוב, או להוריד קודם לטלפון ולבחור משם.`, true);
+    }
+    if (mode === "file" && (files.length > 1 || unreadable.length)) return addManySources(files, e.target, unreadable);
     const fd = new FormData();
     fd.append("title", $("#srcTitle").value);
     fd.append("description", $("#srcDesc").value);
@@ -316,9 +361,9 @@ function openAddSource() {
   });
 }
 
-async function addManySources(files, button) {
+async function addManySources(files, button, unreadable = []) {
   button.disabled = true;
-  const failed = [];
+  const failed = unreadable.map((n) => `${n}: לא ניתן היה לקרוא את הקובץ (נסו להוריד אותו קודם לטלפון)`);
   for (const [i, f] of files.entries()) {
     button.innerHTML = `<span class="spinner"></span> מוסיף ${i + 1} מתוך ${files.length}…`;
     const fd = new FormData();
@@ -332,7 +377,7 @@ async function addManySources(files, button) {
   closeModal();
   await loadState();
   if (location.hash === "#/sources") renderSources();
-  const added = files.length - failed.length;
+  const added = files.length - (failed.length - unreadable.length);
   if (failed.length) toast(`נוספו ${added} מקורות. לא נוספו: ${failed.join(" · ")}`, true);
   else toast(`נוספו ${added} מקורות`);
 }
