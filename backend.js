@@ -603,6 +603,7 @@ const routes = [
       ...(c.day ? { entryPreview: (entry || "").slice(0, 160), entryLength: (entry || "").trim().length } : {}),
     })),
     reminders: db.reminders.slice(-60),
+    morning: db.morning || null,
     memory: {
       enabled: db.memory.enabled,
       hasText: !!db.memory.text.trim(),
@@ -995,6 +996,54 @@ ${[conv.entry?.trim() && `מה שכתבתי ביומן:\n${conv.entry.trim()}`, 
     conv.reminder = { text, createdAt: reminder.createdAt, id: reminder.id, forDay: reminder.forDay };
     await save();
     return reminder;
+  }],
+
+  // One morning card that merges every unread reminder meant for today.
+  // It is rebuilt only when that set of reminders changes.
+  ["POST", /^\/api\/morning$/, async () => {
+    const today = new Date().toLocaleDateString("sv");
+    const pending = db.reminders.filter((r) => !r.done && r.forDay <= today).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    if (pending.length < 2) return null;
+    const ids = pending.map((r) => r.id);
+    if (db.morning?.day === today && db.morning.reminderIds.join() === ids.join()) return db.morning;
+    const text = await oneShot({
+      system:
+        "את/ה מלווה רגשי/ת חם/ה שמכין/ה למשתמש/ת כרטיס בוקר אחד, קצר וברור, מתוך כמה כרטיסי תזכורת משיחות שונות. עברית טבעית וחמה, בלי להמציא. Markdown פשוט.",
+      effort: "low",
+      content: `אחד/י את כרטיסי התזכורת הבאים לכרטיס בוקר אחד, בדיוק במבנה הזה:
+
+## מה הבנתי
+עד 4 המסקנות החשובות ביותר מכל הכרטיסים, בלי כפילויות.
+
+## איך לפעול היום
+עד 4 התנהגויות מעשיות. אם יש דומות - אחד/י אותן לאחת.
+
+## אפירמציות
+3-4 אפירמציות, הכי מתאימות ומחזקות מכל הכרטיסים.
+
+## לזכור
+משפט אחד שמחבר את הכל.
+
+שמור/י על הניסוח של המשתמש/ת ועל המין הדקדוקי שבכרטיסים. קצר: כל הכרטיס נקרא בפחות מדקה.
+
+${pending.map((r, i) => `<כרטיס ${i + 1}: ${r.title}>\n${r.text}\n</כרטיס ${i + 1}>`).join("\n\n")}`,
+    });
+    db.morning = {
+      day: today,
+      text,
+      reminderIds: ids,
+      sources: pending.map((r) => ({ conversationId: r.conversationId, title: r.title })),
+      createdAt: now(),
+    };
+    await save();
+    return db.morning;
+  }],
+
+  ["POST", /^\/api\/morning\/done$/, async () => {
+    const ids = db.morning?.reminderIds || [];
+    db.reminders.forEach((r) => ids.includes(r.id) && (r.done = true));
+    await save();
+    return { ok: true };
   }],
 
   ["PATCH", /^\/api\/reminders\/([^/]+)$/, async ([rid], body) => {

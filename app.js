@@ -509,25 +509,69 @@ async function renderMemory() {
 }
 
 // ---------- reminders ----------
-// The newest card meant for today or earlier that wasn't marked as read.
-function currentReminder() {
-  return (state.reminders || [])
-    .filter((r) => !r.done && r.forDay <= localDay())
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+// Unread cards meant for today or earlier.
+const pendingReminders = () =>
+  (state.reminders || []).filter((r) => !r.done && r.forDay <= localDay()).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+// One card for the morning: a single reminder as is, or several merged into one.
+function todayReminderCard() {
+  const pending = pendingReminders();
+  if (!pending.length) return "";
+  if (pending.length === 1) {
+    const r = pending[0];
+    return `<div class="card reminder-card">
+      <div class="panel-head"><h3>☀️ התזכורת שלך ${r.forDay === localDay() ? "להיום" : `מ${esc(dayTitle(r.forDay))}`}</h3></div>
+      <div class="card-meta">מתוך: <a href="#/c/${r.conversationId}">${esc(r.title)}</a></div>
+      <div class="md">${md(r.text)}</div>
+      <div class="card-actions">
+        <button class="btn btn-sm btn-primary" data-reminder-done="${r.id}">✓ קראתי</button>
+        <button class="btn btn-sm" data-go="#/reminders">כל התזכורות</button>
+      </div>
+    </div>`;
+  }
+  const ids = [...pending].reverse().map((r) => r.id).join();
+  const m = state.morning;
+  if (m && m.day === localDay() && m.reminderIds.join() === ids) {
+    return `<div class="card reminder-card">
+      <div class="panel-head"><h3>☀️ כרטיס הבוקר שלך</h3></div>
+      <div class="card-meta">מתוך ${m.sources.length} שיחות: ${m.sources.map((x) => `<a href="#/c/${x.conversationId}">${esc(x.title)}</a>`).join(" · ")}</div>
+      <div class="md">${md(m.text)}</div>
+      <div class="card-actions">
+        <button class="btn btn-sm btn-primary" data-action="morning-done">✓ קראתי</button>
+        <button class="btn btn-sm" data-go="#/reminders">כל התזכורות</button>
+      </div>
+    </div>`;
+  }
+  // Not merged yet: merge now and show the card when it's ready.
+  buildMorningCard();
+  return `<div class="card reminder-card" id="morningCard">
+    <div class="panel-head"><h3>☀️ כרטיס הבוקר שלך</h3></div>
+    <div class="loading-line"><span class="spinner"></span> מאחד/ת ${pending.length} תזכורות לכרטיס אחד…</div>
+  </div>`;
 }
 
-function todayReminderCard() {
-  const r = currentReminder();
-  if (!r) return "";
-  return `<div class="card reminder-card">
-    <div class="panel-head"><h3>☀️ התזכורת שלך ${r.forDay === localDay() ? "להיום" : `מ${esc(dayTitle(r.forDay))}`}</h3></div>
-    <div class="card-meta">מתוך: <a href="#/c/${r.conversationId}">${esc(r.title)}</a></div>
-    <div class="md">${md(r.text)}</div>
-    <div class="card-actions">
-      <button class="btn btn-sm btn-primary" data-reminder-done="${r.id}">✓ קראתי</button>
-      <button class="btn btn-sm" data-go="#/reminders">כל התזכורות</button>
-    </div>
-  </div>`;
+let morningBuild = null;
+function buildMorningCard() {
+  if (morningBuild || !getApiKey()) {
+    if (!getApiKey()) setTimeout(() => showMorningFallback("כדי לאחד את התזכורות צריך מפתח API בהגדרות."), 0);
+    return;
+  }
+  morningBuild = api("/api/morning", { method: "POST" })
+    .then(async () => {
+      await loadState();
+      if (!location.hash || location.hash === "#/") renderHome();
+    })
+    .catch((err) => showMorningFallback(err.message))
+    .finally(() => (morningBuild = null));
+}
+
+// If merging fails, the separate cards are still there to read.
+function showMorningFallback(why) {
+  const box = $("#morningCard");
+  if (!box) return;
+  box.innerHTML = `<div class="panel-head"><h3>☀️ התזכורות שלך</h3></div>
+    <div class="card-meta">לא הצלחתי לאחד אותן לכרטיס אחד (${esc(why)}). אפשר לקרוא אותן אחת-אחת:</div>
+    <div class="card-actions"><button class="btn btn-sm btn-primary" data-go="#/reminders">לתזכורות</button></div>`;
 }
 
 function renderReminders() {
@@ -536,7 +580,7 @@ function renderReminders() {
   view.innerHTML = `
     <div class="page">
       <div class="page-head"><div><h1>☀️ תזכורות</h1>
-        <p class="lead">כרטיסים מסוף השיחות: מה הבנת, איך לפעול ואפירמציות. התזכורת של היום מופיעה במסך הראשי.</p></div></div>
+        <p class="lead">כרטיסים מסוף השיחות: מה הבנת, איך לפעול ואפירמציות. בבוקר הם מתאחדים לכרטיס אחד במסך הראשי.</p></div></div>
       ${
         list.length
           ? list
@@ -1290,7 +1334,7 @@ async function runReminder() {
   try {
     const r = await api(`/api/conversations/${conv.id}/reminder`, { method: "POST" });
     conv.reminder = { text: r.text, createdAt: r.createdAt, id: r.id, forDay: r.forDay };
-    toast(r.forDay === localDay() ? "התזכורת תחכה לך במסך הראשי היום" : "התזכורת תחכה לך מחר בבוקר במסך הראשי");
+    toast(r.forDay === localDay() ? "התזכורת תחכה לך במסך הראשי היום" : "התזכורת תיכנס לכרטיס הבוקר של מחר");
     loadState();
   } catch (err) {
     toast(err.message, true);
@@ -1776,6 +1820,10 @@ document.addEventListener("click", async (e) => {
         toast("הגיבוי נכשל: " + err.message, true);
       }
       return;
+    case "morning-done":
+      await api("/api/morning/done", { method: "POST" });
+      await loadState();
+      return renderHome();
     case "backup-later":
       localStorage.setItem("backupSnoozeUntil", String(Date.now() + 3 * DAY));
       renderSidebar();
