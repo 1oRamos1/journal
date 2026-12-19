@@ -197,6 +197,7 @@ async function route() {
     if (m) await renderChat(m[1]);
     else if (day) await renderDay(day[1]);
     else if (hash === "#/days") renderDays();
+    else if (hash === "#/reminders") renderReminders();
     else if (hash === "#/memory") await renderMemory();
     else if (hash === "#/sources") renderSources();
     else if (hash === "#/templates") renderTemplates();
@@ -221,6 +222,7 @@ function renderHome() {
   const hasSources = activeSources().length > 0;
   view.innerHTML = `
     <div class="page welcome">
+      ${todayReminderCard()}
       <div class="big">📔</div>
       <h1>שלום, טוב שבאת</h1>
       <p class="lead">מקום שקט לכתוב, לחשוב ולשוחח - על בסיס הספרים והמקורות שבחרת.</p>
@@ -504,6 +506,56 @@ async function renderMemory() {
     toast("הזיכרון נמחק");
     renderMemory();
   });
+}
+
+// ---------- reminders ----------
+// The newest card meant for today or earlier that wasn't marked as read.
+function currentReminder() {
+  return (state.reminders || [])
+    .filter((r) => !r.done && r.forDay <= localDay())
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+}
+
+function todayReminderCard() {
+  const r = currentReminder();
+  if (!r) return "";
+  return `<div class="card reminder-card">
+    <div class="panel-head"><h3>☀️ התזכורת שלך ${r.forDay === localDay() ? "להיום" : `מ${esc(dayTitle(r.forDay))}`}</h3></div>
+    <div class="card-meta">מתוך: <a href="#/c/${r.conversationId}">${esc(r.title)}</a></div>
+    <div class="md">${md(r.text)}</div>
+    <div class="card-actions">
+      <button class="btn btn-sm btn-primary" data-reminder-done="${r.id}">✓ קראתי</button>
+      <button class="btn btn-sm" data-go="#/reminders">כל התזכורות</button>
+    </div>
+  </div>`;
+}
+
+function renderReminders() {
+  setTopTitle("תזכורות");
+  const list = [...(state.reminders || [])].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  view.innerHTML = `
+    <div class="page">
+      <div class="page-head"><div><h1>☀️ תזכורות</h1>
+        <p class="lead">כרטיסים מסוף השיחות: מה הבנת, איך לפעול ואפירמציות. התזכורת של היום מופיעה במסך הראשי.</p></div></div>
+      ${
+        list.length
+          ? list
+              .map(
+                (r) => `
+        <div class="card reminder-card ${r.done ? "done" : ""}">
+          <div class="panel-head"><h3>${esc(r.title)}</h3><span class="card-meta">ל${esc(reminderDayLabel(r.forDay))}${r.done ? " · נקרא" : ""}</span></div>
+          <div class="md">${md(r.text)}</div>
+          <div class="card-actions">
+            ${r.done ? `<button class="btn btn-sm" data-reminder-again="${r.id}">↺ להציג שוב היום</button>` : `<button class="btn btn-sm btn-primary" data-reminder-done="${r.id}">✓ קראתי</button>`}
+            <button class="btn btn-sm" data-open="${r.conversationId}">לשיחה</button>
+            <button class="btn btn-sm btn-danger" data-reminder-del="${r.id}">מחיקה</button>
+          </div>
+        </div>`
+              )
+              .join("")
+          : `<div class="card empty-note">עוד אין תזכורות. בסוף שיחה לוחצים "☀️ תזכורת", והיא תחכה כאן ובמסך הראשי.</div>`
+      }
+    </div>`;
 }
 
 // ---------- sources ----------
@@ -1102,6 +1154,12 @@ function renderMessages() {
   let html = visible.length
     ? visible.map(msgHtml).join("")
     : `<div class="empty-chat"><div class="big">🕯️</div><p>זה מקום בטוח. אפשר להתחיל מכל מקום - מה שעל הלב עכשיו.</p></div>`;
+  if (visible.some((m) => m.role === "assistant")) {
+    html += `<div class="end-actions"><span>סיימת לעכשיו?</span>
+      <button class="btn btn-sm btn-soft" data-end="summary">📝 סיכום ותובנות</button>
+      <button class="btn btn-sm btn-primary" data-end="reminder">☀️ תזכורת ${new Date().getHours() >= 12 ? "למחר בבוקר" : "להיום"}</button></div>`;
+  }
+  if (conv.reminder) html += insightPanel("reminder", `☀️ תזכורת ל${reminderDayLabel(conv.reminder.forDay)}`, conv.reminder);
   if (conv.summary) html += insightPanel("summary", "📝 סיכום ותובנות", conv.summary);
   if (conv.recommendations) html += insightPanel("books", "📖 ספרים מומלצים", conv.recommendations);
   inner.innerHTML = html;
@@ -1122,14 +1180,15 @@ function bindPanelButtons() {
   $$("[data-copy]").forEach((b) =>
     b.addEventListener("click", async () => {
       const kind = b.dataset.copy;
-      const text = kind === "summary" ? state.current.summary.text : state.current.recommendations.text;
+      const text = { summary: state.current.summary, books: state.current.recommendations, reminder: state.current.reminder }[kind].text;
       await navigator.clipboard.writeText(text);
       toast("הועתק");
     })
   );
   $$("[data-refresh]").forEach((b) =>
-    b.addEventListener("click", () => (b.dataset.refresh === "summary" ? runSummary() : runConversationBooks()))
+    b.addEventListener("click", () => ({ summary: runSummary, books: runConversationBooks, reminder: runReminder })[b.dataset.refresh]())
   );
+  $$("[data-end]").forEach((b) => b.addEventListener("click", () => (b.dataset.end === "summary" ? runSummary() : runReminder())));
 }
 
 function scrollDown() {
@@ -1211,6 +1270,34 @@ async function runSummary() {
   if (state.current === conv) {
     renderMessages();
     $("#panel-summary")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+}
+
+const reminderDayLabel = (day) => (day === localDay() ? "היום" : day === shiftDay(localDay(), 1) ? "מחר בבוקר" : dayTitle(day));
+
+async function runReminder() {
+  const conv = state.current;
+  if (!getApiKey()) return openSettings();
+  $(".end-actions")?.remove();
+  const anchor = $("#panel-reminder") || document.createElement("div");
+  if (!anchor.id) {
+    anchor.className = "panel";
+    anchor.id = "panel-reminder";
+    $("#msgInner").appendChild(anchor);
+  }
+  anchor.innerHTML = `<div class="loading-line"><span class="spinner"></span> כותב/ת תזכורת: מסקנות, איך לפעול ואפירמציות…</div>`;
+  anchor.scrollIntoView({ behavior: "smooth", block: "start" });
+  try {
+    const r = await api(`/api/conversations/${conv.id}/reminder`, { method: "POST" });
+    conv.reminder = { text: r.text, createdAt: r.createdAt, id: r.id, forDay: r.forDay };
+    toast(r.forDay === localDay() ? "התזכורת תחכה לך במסך הראשי היום" : "התזכורת תחכה לך מחר בבוקר במסך הראשי");
+    loadState();
+  } catch (err) {
+    toast(err.message, true);
+  }
+  if (state.current === conv) {
+    renderMessages();
+    $("#panel-reminder")?.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 }
 
@@ -1657,7 +1744,7 @@ document.addEventListener("keydown", (e) => {
 
 // ---------- global click delegation ----------
 document.addEventListener("click", async (e) => {
-  const t = e.target.closest("[data-action],[data-view],[data-go],[data-open],[data-toggle],[data-start-template],[data-edit-template],[data-del-template],[data-preset],[data-start-method],[data-view-source],[data-chat-source],[data-del-source],[data-folder-edit],[data-folder-books]");
+  const t = e.target.closest("[data-action],[data-view],[data-go],[data-open],[data-toggle],[data-start-template],[data-edit-template],[data-del-template],[data-preset],[data-start-method],[data-reminder-done],[data-reminder-again],[data-reminder-del],[data-view-source],[data-chat-source],[data-del-source],[data-folder-edit],[data-folder-books]");
   if (!t) return;
   const d = t.dataset;
 
@@ -1715,7 +1802,20 @@ document.addEventListener("click", async (e) => {
     renderSidebar();
   } else if (d.startTemplate) startTemplate(d.startTemplate);
   else if (d.editTemplate) openTemplateEditor(state.templates.find((x) => x.id === d.editTemplate));
-  else if (d.preset) {
+  else if (d.reminderDone || d.reminderAgain) {
+    await api(`/api/reminders/${d.reminderDone || d.reminderAgain}`, {
+      method: "PATCH",
+      body: d.reminderDone ? { done: true } : { done: false, forDay: localDay() },
+    });
+    await loadState();
+    location.hash === "#/reminders" ? renderReminders() : renderHome();
+    if (d.reminderAgain) toast("התזכורת תופיע במסך הראשי");
+  } else if (d.reminderDel) {
+    if (!confirm("למחוק את התזכורת?")) return;
+    await api(`/api/reminders/${d.reminderDel}`, { method: "DELETE" });
+    await loadState();
+    renderReminders();
+  } else if (d.preset) {
     const { key, ...m } = METHODS.find((x) => x.key === d.preset);
     openTemplateEditor(null, { ...m, methodKey: key, sourceIds: [], folderId: null, instructions: "" });
   } else if (d.startMethod) startMethod(d.startMethod);

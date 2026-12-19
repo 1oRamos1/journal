@@ -380,3 +380,11 @@ a.source-chip { text-decoration: none; color: inherit; }
 .pdf-add { padding: 2px 10px; margin-inline-start: 4px; vertical-align: middle; }
 .md a { color: var(--caramel-dark, #8a5a33); text-decoration: underline; }
 .field:has(> #bScope) { flex-basis: 100%; min-width: 100%; }
+
+/* end of conversation + morning reminder */
+.end-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: center; margin: 14px auto 4px; padding: 10px 12px; border: 1px dashed var(--line); border-radius: var(--radius-sm); color: var(--brown); font-size: 14px; max-width: 560px; }
+.reminder-card { text-align: start; margin-bottom: 14px; background: linear-gradient(180deg, #fff9ec, #fffdf8); border-color: #ecd9b4; }
+.reminder-card h3 { margin: 0; font-family: var(--font-display); font-weight: 600; color: var(--brown-dark); }
+.reminder-card.done { opacity: .7; background: var(--paper); }
+.reminder-card .md h2 { font-size: 16px; margin: 12px 0 4px; }
+.reminder-card .card-meta a { color: var(--brown); }

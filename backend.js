@@ -77,7 +77,7 @@ async function idb(store, mode, fn) {
 }
 
 const emptyMemory = () => ({ text: "", enabled: true, updatedAt: null, previous: null });
-const emptyDb = () => ({ sources: [], folders: [], templates: [], conversations: [], memory: emptyMemory() });
+const emptyDb = () => ({ sources: [], folders: [], templates: [], conversations: [], memory: emptyMemory(), reminders: [] });
 let db = { ...emptyDb(), ...((await idb("state", "readonly", (s) => s.get("db"))) || {}) };
 db.memory = { ...emptyMemory(), ...db.memory };
 
@@ -602,6 +602,7 @@ const routes = [
       messageCount: messages.filter((m) => !m.hidden).length,
       ...(c.day ? { entryPreview: (entry || "").slice(0, 160), entryLength: (entry || "").trim().length } : {}),
     })),
+    reminders: db.reminders.slice(-60),
     memory: {
       enabled: db.memory.enabled,
       hasText: !!db.memory.text.trim(),
@@ -954,6 +955,61 @@ ${transcript(conv)}
     conv.summary = { text, createdAt: now() };
     await save();
     return conv.summary;
+  }],
+
+  // A short card to carry into the day: conclusions, how to act, affirmations.
+  // Made in the evening it is for tomorrow morning; made before noon it is for today.
+  ["POST", /^\/api\/conversations\/([^/]+)\/reminder$/, async ([cid]) => {
+    const conv = find("conversations", cid) || fail("השיחה לא נמצאה");
+    if (!conv.messages.some((m) => m.role === "assistant")) fail("אין עדיין מספיק תוכן לתזכורת");
+    const text = await oneShot({
+      system:
+        "את/ה מלווה רגשי/ת חם/ה שכותב/ת למשתמש/ת כרטיס תזכורת קצר לקרוא בבוקר, על בסיס שיחה שהייתה. עברית טבעית וחמה, בלי להמציא דברים שלא עלו. Markdown פשוט.",
+      content: `כתוב/כתבי כרטיס תזכורת על בסיס השיחה, בדיוק במבנה הזה:
+
+## מה הבנתי
+2-3 מסקנות או תובנות מהשיחה, כל אחת במשפט אחד, בגוף ראשון ("הבנתי ש...").
+
+## איך לפעול היום
+3 התנהגויות מעשיות וקונקרטיות לזכור במהלך היום, כל אחת בשורה ("כש... אני ...").
+
+## אפירמציות
+3 אפירמציות בגוף ראשון שמבוססות על מה שעלה בשיחה. אמינות ולא מוגזמות, כדי שיהיה אפשר להאמין בהן (למשל "מותר לי לנוח גם כשלא סיימתי הכל", ולא "אני מושלם/ת").
+
+## לזכור
+משפט אחד קצר, הכי חשוב מכל השיחה.
+
+כתוב/כתבי באותו מין דקדוקי שהמשתמש/ת משתמש/ת בו על עצמו/ה; אם לא ידוע - צורה ניטרלית. קצר: כל הכרטיס נקרא בפחות מדקה.
+${conv.summary?.text ? `\n<סיכום_השיחה>\n${conv.summary.text}\n</סיכום_השיחה>\n` : ""}
+<שיחה>
+${[conv.entry?.trim() && `מה שכתבתי ביומן:\n${conv.entry.trim()}`, transcript(conv)].filter(Boolean).join("\n\n")}
+</שיחה>`,
+    });
+    const nowD = new Date();
+    const forDay = new Date(nowD);
+    if (nowD.getHours() >= 12) forDay.setDate(forDay.getDate() + 1);
+    const reminder = { id: id(), conversationId: cid, title: conv.title, text, createdAt: now(), forDay: forDay.toLocaleDateString("sv"), done: false };
+    // One card per conversation: making it again replaces the old one.
+    db.reminders = db.reminders.filter((r) => r.conversationId !== cid);
+    db.reminders.push(reminder);
+    conv.reminder = { text, createdAt: reminder.createdAt, id: reminder.id, forDay: reminder.forDay };
+    await save();
+    return reminder;
+  }],
+
+  ["PATCH", /^\/api\/reminders\/([^/]+)$/, async ([rid], body) => {
+    const r = db.reminders.find((x) => x.id === rid) || fail("התזכורת לא נמצאה");
+    if ("done" in body) r.done = !!body.done;
+    if (body.forDay) r.forDay = body.forDay;
+    await save();
+    return r;
+  }],
+
+  ["DELETE", /^\/api\/reminders\/([^/]+)$/, async ([rid]) => {
+    db.reminders = db.reminders.filter((x) => x.id !== rid);
+    db.conversations.forEach((c) => c.reminder?.id === rid && (c.reminder = null));
+    await save();
+    return { ok: true };
   }],
 
   ["POST", /^\/api\/recommendations$/, async (_, body) => {
