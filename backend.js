@@ -1,8 +1,8 @@
 // Runs entirely in the browser: data lives in IndexedDB on this device,
 // and Claude is called directly with the user's own API key.
-import Anthropic from "./vendor/anthropic.js";
-import { isZip, docxToText } from "./zip.js";
-import { pdfToText, indexSource, indexed, search, forget } from "./library.js";
+import Anthropic from "./vendor/anthropic.js?v=202612191554";
+import { isZip, docxToText } from "./zip.js?v=202612191554";
+import { pdfToText, pdfPages, indexSource, indexed, search, forget } from "./library.js?v=202612191554";
 
 const MODEL = "claude-opus-5-5";
 // On a safety-classifier refusal, the API re-runs the request on a fallback model.
@@ -413,6 +413,34 @@ async function sourceText(src) {
   await putFile(src.id + ":text", text);
   src.chars = text.length;
   return text;
+}
+
+// Quick look at PDFs that were never opened, so a broken file shows up in the library
+// before it is used in a conversation. Returns the titles of the broken ones.
+let checking = null;
+export function checkPdfs() {
+  checking ||= (async () => {
+    let changed = false;
+    for (const src of db.sources) {
+      if (src.type !== "pdf" || src.checked || src.archived) continue;
+      const data = await getFile(src.id);
+      if (data == null) continue;
+      try {
+        await pdfPages(data);
+        src.unreadable = false;
+      } catch (err) {
+        console.warn("unreadable pdf", src.title, err);
+        src.unreadable = true;
+        src.pages = 0;
+        await putFile(src.id + ":text", "");
+      }
+      src.checked = true;
+      changed = true;
+    }
+    if (changed) await save();
+    return db.sources.filter((s) => s.unreadable && !s.archived).map((s) => s.title);
+  })().finally(() => (checking = null));
+  return checking;
 }
 
 async function sourceStats(src, onStatus) {

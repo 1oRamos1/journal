@@ -1,7 +1,8 @@
-import { readZip, isZip } from "./zip.js";
-import { openPdfViewer } from "./pdfview.js";
-import { METHODS } from "./methods.js";
-import { api, updateMemory, sendMessage as streamReply, getApiKey, setApiKey, exportBackup, exportSources, readPack, applyPack, storageStatus } from "./backend.js";
+import { readZip, isZip } from "./zip.js?v=202612191554";
+export const APP_VERSION = "202612191554";
+import { openPdfViewer } from "./pdfview.js?v=202612191554";
+import { METHODS } from "./methods.js?v=202612191554";
+import { api, updateMemory, checkPdfs, sendMessage as streamReply, getApiKey, setApiKey, exportBackup, exportSources, readPack, applyPack, storageStatus } from "./backend.js?v=202612191554";
 
 // ---------- tiny helpers ----------
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -627,6 +628,12 @@ function renderReminders() {
 // ---------- sources ----------
 function renderSources() {
   setTopTitle("מקורות");
+  // Broken PDFs are found in the background and marked when the page is drawn again.
+  checkPdfs().then(async (bad) => {
+    if (!bad.length || location.hash !== "#/sources") return;
+    await loadState();
+    if (location.hash === "#/sources" && $$(".source-bad").length < bad.length) renderSources();
+  });
   const list = activeSources();
   view.innerHTML = `
     <div class="page">
@@ -646,7 +653,7 @@ function renderSources() {
               <div class="card-title">${s.type === "pdf" ? "📕" : "📄"} ${esc(s.title)}</div>
               ${s.description ? `<div class="card-meta">${esc(s.description)}</div>` : ""}
               <div class="card-meta">${s.type === "pdf" ? "PDF" : "טקסט"} · ${fmtSize(s.size)} · ${fmtDate(s.createdAt)}</div>
-              ${s.unreadable ? `<div class="card-meta" style="color:#9a4a3a">⚠️ הקובץ פגום ולא נקרא. כדאי למחוק אותו ולהעלות שוב</div>` : ""}
+              ${s.unreadable ? `<div class="card-meta source-bad" style="color:#9a4a3a">⚠️ הקובץ פגום ולא נקרא. כדאי למחוק אותו ולהעלות שוב</div>` : ""}
               <div class="card-actions">
                 <button class="btn btn-sm" data-view-source="${s.id}">צפייה</button>
                 <button class="btn btn-sm" data-chat-source="${s.id}">💬 שיחה על המקור</button>
@@ -1671,6 +1678,7 @@ function openSettings() {
     </div>
     <hr style="border:0;border-top:1px solid var(--line);margin:22px 0 16px">
     <div class="field"><label>מה שמור במכשיר הזה</label><span class="hint" id="sStatus">בודק…</span></div>
+    <div class="card-meta" style="text-align:center">גרסה ${APP_VERSION || "פיתוח"}</div>
     <div class="field"><label>גיבוי ושחזור</label>
       <span class="hint">כל היומנים, השיחות והמקורות שמורים במכשיר הזה בלבד. כדאי לשמור גיבוי ב-iCloud או ב-Google Drive מדי פעם. בעזרת הקובץ אפשר גם להעביר הכול למכשיר אחר.</span>
       <span class="hint"><b>${lastBackupText()}</b></span></div>

@@ -9,7 +9,7 @@ const indexes = new Map(); // source id -> { chunks, tfs, lens }
 let pdfjs;
 async function loadPdfjs() {
   if (!pdfjs) {
-    pdfjs = await import("./vendor/pdfjs/pdf.min.mjs");
+    pdfjs = await import("./vendor/pdfjs/pdf.min.mjs?v=202612191554");
     pdfjs.GlobalWorkerOptions.workerSrc = new URL("./vendor/pdfjs/pdf.worker.min.mjs", import.meta.url).href;
   }
   return pdfjs;
@@ -155,4 +155,13 @@ export function search(sourceIds, terms, { limit = 14, perSource = 5 } = {}) {
     if (picked.length >= limit) break;
   }
   return picked;
+}
+
+// Opens a PDF only far enough to know it is readable. Returns its page count.
+export async function pdfPages(buf) {
+  const lib = await loadPdfjs();
+  const doc = await lib.getDocument({ data: new Uint8Array(buf.slice(0)) }).promise;
+  const n = doc.numPages;
+  doc.destroy();
+  return n;
 }
