@@ -1,6 +1,7 @@
 // Runs entirely in the browser: data lives in IndexedDB on this device,
 // and Claude is called directly with the user's own API key.
 import Anthropic from "./vendor/anthropic.js";
+import { isZip, docxToText } from "./zip.js";
 
 const MODEL = "claude-opus-5-5";
 // On a safety-classifier refusal, the API re-runs the request on a fallback model.
@@ -161,6 +162,15 @@ ${questions}
   }`;
 }
 
+// "Shadow%20Work%20Worksheet.pdf" -> "Shadow Work Worksheet"
+function niceTitle(fileName) {
+  let t = fileName.split("/").pop().replace(/\.[^.]+$/, "");
+  try {
+    if (/%[0-9a-f]{2}/i.test(t)) t = decodeURIComponent(t);
+  } catch {}
+  return t.replace(/_/g, " ").replace(/\s+/g, " ").trim() || fileName;
+}
+
 function toBase64(buf) {
   const bytes = new Uint8Array(buf);
   let bin = "";
@@ -293,13 +303,31 @@ const routes = [
       }
       const head = new TextDecoder().decode(new Uint8Array(buf, 0, Math.min(5, buf.byteLength)));
       const isPdf = head === "%PDF-" || file.type === "application/pdf" || /\.pdf$/i.test(file.name);
-      src.type = isPdf ? "pdf" : "text";
-      src.title = title || file.name.replace(/\.[^.]+$/, "");
-      if (!isPdf && new Uint8Array(buf.slice(0, 4096)).includes(0)) {
-        fail("סוג הקובץ לא נתמך. אפשר להעלות PDF, TXT או Markdown.");
+      src.title = title || niceTitle(file.name);
+      if (isPdf) {
+        src.type = "pdf";
+        await putFile(src.id, buf);
+        src.size = file.size;
+      } else if (/\.docx$/i.test(file.name) || (isZip(buf) && !/\.zip$/i.test(file.name))) {
+        // Word (also what Google Docs becomes when a Drive folder is downloaded)
+        let text;
+        try {
+          text = await docxToText(buf);
+        } catch {
+          fail("לא הצלחתי לקרוא את קובץ ה-Word. אפשר לשמור אותו כ-PDF ולהעלות שוב.");
+        }
+        if (!text) fail("קובץ ה-Word ריק.");
+        src.type = "text";
+        await putFile(src.id, text);
+        src.size = new Blob([text]).size;
+      } else {
+        if (new Uint8Array(buf.slice(0, 4096)).includes(0)) {
+          fail("סוג הקובץ לא נתמך. אפשר להעלות PDF, Word, TXT או Markdown.");
+        }
+        src.type = "text";
+        await putFile(src.id, new TextDecoder().decode(buf));
+        src.size = file.size;
       }
-      await putFile(src.id, isPdf ? buf : new TextDecoder().decode(buf));
-      src.size = file.size;
     } else if (file) {
       fail(`הקובץ "${file.name}" ריק. אם הוא ב-Google Drive, נסו להוריד אותו קודם לטלפון ולבחור משם.`);
     } else {

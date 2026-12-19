@@ -1,3 +1,4 @@
+import { readZip, isZip } from "./zip.js";
 import { api, sendMessage as streamReply, getApiKey, setApiKey, exportBackup, exportSources, readPack, applyPack, storageStatus } from "./backend.js";
 
 // ---------- tiny helpers ----------
@@ -257,12 +258,14 @@ function renderSources() {
     </div>`;
 }
 
+const SOURCE_EXT = /\.(pdf|docx|txt|md|markdown|csv|json)$/i;
+
 function openAddSource() {
   let mode = "file";
   openModal(`
     <h2>הוספת מקור</h2>
     <div class="field"><div class="seg" id="srcMode"><button class="on" data-mode="file">📎 קובץ</button><button data-mode="text">✍️ הדבקת טקסט</button></div></div>
-    <div class="field" id="srcFileField"><label>קבצים</label><input class="input" type="file" id="srcFile" multiple accept=".pdf,.txt,.md,.markdown,.csv,.json,text/plain,application/pdf">
+    <div class="field" id="srcFileField"><label>קבצים</label><input class="input" type="file" id="srcFile" multiple accept=".pdf,.docx,.zip,.txt,.md,.markdown,.csv,.json,text/plain,application/pdf,application/zip,application/vnd.openxmlformats-officedocument.wordprocessingml.document">
       <span class="hint" id="srcFileHint">PDF (עד 30MB), TXT או Markdown. אפשר לבחור כמה קבצים יחד - כל קובץ יהפוך למקור נפרד בשם שלו.</span></div>
     <div class="field" id="srcTitleField"><label>שם המקור</label><input class="input" id="srcTitle" placeholder="למשל: האדם מחפש משמעות - ויקטור פרנקל"></div>
     <div class="field" id="srcDescField"><label>תיאור קצר (לא חובה)</label><input class="input" id="srcDesc" placeholder="על מה המקור ולמה הוא חשוב לי"></div>
@@ -282,7 +285,7 @@ function openAddSource() {
   let picked = [];
   let unreadable = [];
   let reading = null;
-  const DEFAULT_HINT = "PDF (עד 30MB), TXT או Markdown. אפשר לבחור כמה קבצים יחד - כל קובץ יהפוך למקור נפרד בשם שלו.";
+  const DEFAULT_HINT = "PDF (עד 30MB), Word, TXT או Markdown - או קובץ ZIP עם הרבה קבצים בפנים. אפשר לבחור כמה קבצים יחד; כל קובץ יהפוך למקור נפרד בשם שלו.";
   // With several files, each one is named after its file, so the name/description fields go away.
   const syncFields = () => {
     const many = mode === "file" && picked.length > 1;
@@ -301,11 +304,41 @@ function openAddSource() {
           (err) => ({ name: f.name, err })
         )
       )
-    ).then((results) => {
-      picked = results.filter((r) => r.file).map((r) => r.file);
+    ).then(async (results) => {
+      picked = [];
       unreadable = results.filter((r) => r.err).map((r) => r.name);
+      let zipped = 0;
+      const skipped = [];
+      for (const r of results.filter((x) => x.file)) {
+        const buf = await r.file.arrayBuffer();
+        if (!(/\.zip$/i.test(r.file.name) || (isZip(buf) && !/\.docx$/i.test(r.file.name)))) {
+          picked.push(r.file);
+          continue;
+        }
+        hint.textContent = `פותח את ${r.file.name}…`;
+        try {
+          for (const entry of await readZip(buf)) {
+            const base = entry.name.split("/").pop();
+            if (!base || base.startsWith(".") || entry.name.startsWith("__MACOSX/")) continue;
+            if (entry.error || !SOURCE_EXT.test(base)) {
+              skipped.push(base);
+              continue;
+            }
+            picked.push(new File([entry.data], base));
+            zipped++;
+          }
+        } catch (err) {
+          unreadable.push(`${r.file.name} (${err.message})`);
+        }
+      }
       const bad = results.filter((r) => r.err);
-      if (bad.length) {
+      const skippedNote = skipped.length ? ` דולגו (סוג לא נתמך): ${skipped.join(", ")}.` : "";
+      if (zipped && !bad.length) {
+        hint.textContent = `נמצאו ${zipped} קבצים בתוך ה-ZIP${picked.length > zipped ? ` ועוד ${picked.length - zipped} קבצים` : ""} - כל אחד יישמר כמקור.${skippedNote}`;
+      } else if (unreadable.length && !bad.length) {
+        hint.style.color = "var(--danger)";
+        hint.textContent = `לא הצלחתי לפתוח: ${unreadable.join(", ")}.${skippedNote}`;
+      } else if (bad.length) {
         hint.style.color = "var(--danger)";
         hint.textContent =
           `לא הצלחתי לקרוא: ${bad.map((b) => b.name).join(", ")}. ` +
