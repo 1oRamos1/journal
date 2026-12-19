@@ -646,6 +646,7 @@ function renderSources() {
               <div class="card-title">${s.type === "pdf" ? "📕" : "📄"} ${esc(s.title)}</div>
               ${s.description ? `<div class="card-meta">${esc(s.description)}</div>` : ""}
               <div class="card-meta">${s.type === "pdf" ? "PDF" : "טקסט"} · ${fmtSize(s.size)} · ${fmtDate(s.createdAt)}</div>
+              ${s.unreadable ? `<div class="card-meta" style="color:#9a4a3a">⚠️ הקובץ פגום ולא נקרא. כדאי למחוק אותו ולהעלות שוב</div>` : ""}
               <div class="card-actions">
                 <button class="btn btn-sm" data-view-source="${s.id}">צפייה</button>
                 <button class="btn btn-sm" data-chat-source="${s.id}">💬 שיחה על המקור</button>
@@ -1215,7 +1216,7 @@ function msgHtml(m) {
   return `<div class="msg ${m.role}"><div class="bubble md">${md(m.content)}</div>${m.ts ? `<div class="time">${fmtDate(m.ts)}</div>` : ""}</div>`;
 }
 
-function renderMessages() {
+function renderMessages(openPanel) {
   const conv = state.current;
   const inner = $("#msgInner");
   if (!inner) return;
@@ -1228,21 +1229,23 @@ function renderMessages() {
       <button class="btn btn-sm btn-soft" data-end="summary">📝 סיכום ותובנות</button>
       <button class="btn btn-sm btn-primary" data-end="reminder">☀️ תזכורת ${new Date().getHours() >= 12 ? "למחר בבוקר" : "להיום"}</button></div>`;
   }
-  if (conv.reminder) html += insightPanel("reminder", `☀️ תזכורת ל${reminderDayLabel(conv.reminder.forDay)}`, conv.reminder);
-  if (conv.summary) html += insightPanel("summary", "📝 סיכום ותובנות", conv.summary);
-  if (conv.recommendations) html += insightPanel("books", "📖 ספרים מומלצים", conv.recommendations);
+  // Saved results stay folded under the conversation, so opening a chat shows the chat.
+  if (conv.reminder) html += insightPanel("reminder", `☀️ תזכורת ל${reminderDayLabel(conv.reminder.forDay)}`, conv.reminder, openPanel);
+  if (conv.summary) html += insightPanel("summary", "📝 סיכום ותובנות", conv.summary, openPanel);
+  if (conv.recommendations) html += insightPanel("books", "📖 ספרים מומלצים", conv.recommendations, openPanel);
   inner.innerHTML = html;
   bindPanelButtons();
   scrollDown();
 }
 
-function insightPanel(kind, title, data) {
-  return `<div class="panel" id="panel-${kind}">
-    <div class="panel-head"><h3>${title}</h3>
+function insightPanel(kind, title, data, openPanel) {
+  return `<details class="panel fold" id="panel-${kind}"${openPanel === kind ? " open" : ""}>
+    <summary class="panel-head"><h3>${title}</h3><span class="fold-hint"></span></summary>
+    <div class="panel-tools"><span class="card-meta">נוצר ${fmtDate(data.createdAt)}</span>
       <span><button class="btn btn-sm" data-copy="${kind}">העתקה</button>
       <button class="btn btn-sm" data-refresh="${kind}">רענון</button></span></div>
-    <div class="card-meta">נוצר ${fmtDate(data.createdAt)}</div>
-    <div class="md">${md(data.text)}</div></div>`;
+    <div class="md">${md(data.text)}</div>
+    <button class="btn btn-sm fold-close" data-fold="${kind}">▲ סגירה וחזרה לשיחה</button></details>`;
 }
 
 function bindPanelButtons() {
@@ -1256,6 +1259,12 @@ function bindPanelButtons() {
   );
   $$("[data-refresh]").forEach((b) =>
     b.addEventListener("click", () => ({ summary: runSummary, books: runConversationBooks, reminder: runReminder })[b.dataset.refresh]())
+  );
+  $$("[data-fold]").forEach((b) =>
+    b.addEventListener("click", () => {
+      $(`#panel-${b.dataset.fold}`).open = false;
+      scrollDown();
+    })
   );
   $$("[data-end]").forEach((b) => b.addEventListener("click", () => (b.dataset.end === "summary" ? runSummary() : runReminder())));
 }
@@ -1348,7 +1357,7 @@ async function runSummary() {
     toast(err.message, true);
   }
   if (state.current === conv) {
-    renderMessages();
+    renderMessages("summary");
     $("#panel-summary")?.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 }
@@ -1376,7 +1385,7 @@ async function runReminder() {
     toast(err.message, true);
   }
   if (state.current === conv) {
-    renderMessages();
+    renderMessages("reminder");
     $("#panel-reminder")?.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 }
@@ -1397,9 +1406,14 @@ async function runConversationBooks() {
     toast(err.message, true);
   }
   if (state.current === conv) {
-    renderMessages();
+    renderMessages("books");
     $("#panel-books")?.scrollIntoView({ behavior: "smooth", block: "start" });
   }
+}
+
+function sourceCheckLine(sid) {
+  const bad = state.sources.find((x) => x.id === sid)?.unreadable;
+  return `<div class="check">${bad ? "⚠️" : "📄"} ${esc(sourceName(sid))}${bad ? ` <span class="card-meta">· הקובץ פגום ולא נקרא. כדאי למחוק אותו ולהעלות שוב</span>` : ""}</div>`;
 }
 
 function openConversationSources() {
@@ -1409,7 +1423,7 @@ function openConversationSources() {
     <h2>מקורות השיחה</h2>
     ${
       conv.sourceIds.length
-        ? `<div class="checklist" style="margin-bottom:14px">${conv.sourceIds.map((s) => `<div class="check">📄 ${esc(sourceName(s))}</div>`).join("")}</div>`
+        ? `<div class="checklist" style="margin-bottom:14px">${conv.sourceIds.map((s) => sourceCheckLine(s)).join("")}</div>`
         : `<p class="card-meta">לשיחה הזו אין עדיין מקורות.</p>`
     }
     ${

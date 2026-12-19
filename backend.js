@@ -369,7 +369,7 @@ async function documentBlocks(sourceIds) {
   const blocks = [];
   for (const sid of sourceIds) {
     const src = find("sources", sid);
-    if (!src) continue;
+    if (!src || src.unreadable) continue;
     const data = await getFile(src.id);
     if (data == null) continue;
     blocks.push(
@@ -399,7 +399,17 @@ async function sourceText(src) {
   if (typeof cached === "string") return cached;
   const data = await getFile(src.id);
   if (data == null) return "";
-  const text = await pdfToText(data, (n) => (src.pages = n));
+  let text;
+  try {
+    text = await pdfToText(data, (n) => (src.pages = n));
+    src.unreadable = false;
+  } catch (err) {
+    // A broken file must not stop the whole conversation: it is left out.
+    console.warn("unreadable pdf", src.title, err);
+    src.unreadable = true;
+    src.pages = 0;
+    text = "";
+  }
   await putFile(src.id + ":text", text);
   src.chars = text.length;
   return text;
@@ -474,7 +484,7 @@ async function prepareSources(conv, onStatus) {
 function libraryCatalog(conv) {
   const lines = validSources(conv.sourceIds).map((sid) => {
     const src = find("sources", sid);
-    return `- ${src.title}${src.description ? ` — ${src.description}` : ""}`;
+    return `- ${src.title}${src.description ? ` — ${src.description}` : ""}${src.unreadable ? " (הקובץ פגום ולא נקרא)" : ""}`;
   });
   return `<ספרייה>
 המקורות שנבחרו לשיחה הזו גדולים מכדי לצרף אותם במלואם, ולכן לכל הודעה שלי מצורפים הקטעים מתוכם שהכי קשורים אליה (נבחרו בחיפוש אוטומטי). אלה המקורות:
@@ -841,6 +851,9 @@ const routes = [
       const isPdf = head === "%PDF-" || file.type === "application/pdf" || /\.pdf$/i.test(file.name);
       src.title = title || niceTitle(file.name);
       if (isPdf) {
+        // Files saved from a web page are sometimes a page that only says "download", named .pdf.
+        const start = new TextDecoder().decode(new Uint8Array(buf, 0, Math.min(1024, buf.byteLength)));
+        if (!start.includes("%PDF-")) fail(`"${src.title}" לא קובץ PDF תקין (אולי נשמר דף אינטרנט במקום הספר). נסו להוריד אותו שוב.`);
         src.type = "pdf";
         await putFile(src.id, buf);
         src.size = file.size;
