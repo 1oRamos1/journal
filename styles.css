@@ -402,11 +402,4 @@ a.source-chip { text-decoration: none; color: inherit; }
 .folder-opt.on { border-color: var(--brown); background: #f3e6d4; font-weight: 600; }
 .folder-opt.new { border-style: dashed; color: var(--brown); }
 
-/* saved summary / books / reminder under a chat: folded */
-details.panel.fold > summary { list-style: none; cursor: pointer; margin-bottom: 0; }
-details.panel.fold > summary::-webkit-details-marker { display: none; }
-details.panel.fold .fold-hint::after { content: "פתיחה ▾"; font-size: 13px; color: var(--muted); white-space: nowrap; }
-details.panel.fold[open] .fold-hint::after { content: "סגירה ▴"; }
-details.panel.fold[open] > summary { margin-bottom: 6px; }
 .panel-tools { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
-.fold-close { margin-top: 12px; }

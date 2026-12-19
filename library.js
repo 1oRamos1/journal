@@ -9,7 +9,7 @@ const indexes = new Map(); // source id -> { chunks, tfs, lens }
 let pdfjs;
 async function loadPdfjs() {
   if (!pdfjs) {
-    pdfjs = await import("./vendor/pdfjs/pdf.min.mjs?v=202612191554");
+    pdfjs = await import("./vendor/pdfjs/pdf.min.mjs?v=202612191559");
     pdfjs.GlobalWorkerOptions.workerSrc = new URL("./vendor/pdfjs/pdf.worker.min.mjs", import.meta.url).href;
   }
   return pdfjs;

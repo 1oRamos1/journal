@@ -1,8 +1,8 @@
-import { readZip, isZip } from "./zip.js?v=202612191554";
-export const APP_VERSION = "202612191554";
-import { openPdfViewer } from "./pdfview.js?v=202612191554";
-import { METHODS } from "./methods.js?v=202612191554";
-import { api, updateMemory, checkPdfs, sendMessage as streamReply, getApiKey, setApiKey, exportBackup, exportSources, readPack, applyPack, storageStatus } from "./backend.js?v=202612191554";
+import { readZip, isZip } from "./zip.js?v=202612191559";
+export const APP_VERSION = "202612191559";
+import { openPdfViewer } from "./pdfview.js?v=202612191559";
+import { METHODS } from "./methods.js?v=202612191559";
+import { api, updateMemory, checkPdfs, sendMessage as streamReply, getApiKey, setApiKey, exportBackup, exportSources, readPack, applyPack, storageStatus } from "./backend.js?v=202612191559";
 
 // ---------- tiny helpers ----------
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -1205,8 +1205,8 @@ async function renderChat(id) {
     }
   });
   $("#send").addEventListener("click", () => sendMessage());
-  $("#btnSummary").addEventListener("click", () => runSummary());
-  $("#btnBooks").addEventListener("click", () => runConversationBooks());
+  $("#btnSummary").addEventListener("click", () => showInsight("summary"));
+  $("#btnBooks").addEventListener("click", () => showInsight("books"));
   $("#btnSources").addEventListener("click", () => openConversationSources());
   $("#chipSources")?.addEventListener("click", () => openConversationSources());
   $("#btnMore").addEventListener("click", () => openConversationMenu());
@@ -1223,7 +1223,7 @@ function msgHtml(m) {
   return `<div class="msg ${m.role}"><div class="bubble md">${md(m.content)}</div>${m.ts ? `<div class="time">${fmtDate(m.ts)}</div>` : ""}</div>`;
 }
 
-function renderMessages(openPanel) {
+function renderMessages() {
   const conv = state.current;
   const inner = $("#msgInner");
   if (!inner) return;
@@ -1236,44 +1236,73 @@ function renderMessages(openPanel) {
       <button class="btn btn-sm btn-soft" data-end="summary">📝 סיכום ותובנות</button>
       <button class="btn btn-sm btn-primary" data-end="reminder">☀️ תזכורת ${new Date().getHours() >= 12 ? "למחר בבוקר" : "להיום"}</button></div>`;
   }
-  // Saved results stay folded under the conversation, so opening a chat shows the chat.
-  if (conv.reminder) html += insightPanel("reminder", `☀️ תזכורת ל${reminderDayLabel(conv.reminder.forDay)}`, conv.reminder, openPanel);
-  if (conv.summary) html += insightPanel("summary", "📝 סיכום ותובנות", conv.summary, openPanel);
-  if (conv.recommendations) html += insightPanel("books", "📖 ספרים מומלצים", conv.recommendations, openPanel);
   inner.innerHTML = html;
   bindPanelButtons();
   scrollDown();
 }
 
-function insightPanel(kind, title, data, openPanel) {
-  return `<details class="panel fold" id="panel-${kind}"${openPanel === kind ? " open" : ""}>
-    <summary class="panel-head"><h3>${title}</h3><span class="fold-hint"></span></summary>
-    <div class="panel-tools"><span class="card-meta">נוצר ${fmtDate(data.createdAt)}</span>
-      <span><button class="btn btn-sm" data-copy="${kind}">העתקה</button>
-      <button class="btn btn-sm" data-refresh="${kind}">רענון</button></span></div>
-    <div class="md">${md(data.text)}</div>
-    <button class="btn btn-sm fold-close" data-fold="${kind}">▲ סגירה וחזרה לשיחה</button></details>`;
+function bindPanelButtons() {
+  $$("[data-end]").forEach((b) => b.addEventListener("click", () => showInsight(b.dataset.end)));
 }
 
-function bindPanelButtons() {
-  $$("[data-copy]").forEach((b) =>
-    b.addEventListener("click", async () => {
-      const kind = b.dataset.copy;
-      const text = { summary: state.current.summary, books: state.current.recommendations, reminder: state.current.reminder }[kind].text;
-      await navigator.clipboard.writeText(text);
+// Summary, book recommendations and the reminder open over the chat (from the buttons at
+// the top, or at the end of the chat) instead of piling up under the conversation.
+const INSIGHTS = {
+  summary: {
+    title: () => "📝 סיכום ותובנות",
+    key: "summary",
+    loading: "מסכם/ת את השיחה ומחלץ/ת תובנות…",
+    run: (conv) => api(`/api/conversations/${conv.id}/summary`, { method: "POST" }),
+  },
+  books: {
+    title: () => "📖 ספרים מומלצים",
+    key: "recommendations",
+    loading: "מחפש/ת ספרים שמתאימים לנושאי השיחה ועותקי PDF חינמיים…",
+    run: (conv) => api("/api/recommendations", { method: "POST", body: { conversationId: conv.id } }),
+  },
+  reminder: {
+    title: (conv) => `☀️ תזכורת ל${conv.reminder ? reminderDayLabel(conv.reminder.forDay) : "הבוקר"}`,
+    key: "reminder",
+    loading: "כותב/ת תזכורת: מסקנות, איך לפעול ואפירמציות…",
+    run: async (conv) => {
+      const r = await api(`/api/conversations/${conv.id}/reminder`, { method: "POST" });
+      toast(r.forDay === localDay() ? "התזכורת תחכה לך במסך הראשי היום" : "התזכורת תיכנס לכרטיס הבוקר של מחר");
+      loadState();
+      return { text: r.text, createdAt: r.createdAt, id: r.id, forDay: r.forDay };
+    },
+  },
+};
+
+async function showInsight(kind, fresh = false) {
+  const conv = state.current;
+  const kindDef = INSIGHTS[kind];
+  if (!getApiKey()) return openSettings();
+  const saved = conv[kindDef.key];
+  if (saved && !fresh) {
+    openModal(`
+      <h2>${kindDef.title(conv)}</h2>
+      <div class="panel-tools"><span class="card-meta">נוצר ${fmtDate(saved.createdAt)}</span>
+        <span><button class="btn btn-sm" id="insCopy">העתקה</button>
+        <button class="btn btn-sm" id="insRefresh">🔄 ליצור מחדש</button></span></div>
+      <div class="md insight-body">${md(saved.text)}</div>
+      <div class="modal-actions"><button class="btn btn-primary" data-action="close-modal">חזרה לשיחה</button></div>`, true);
+    if (kind === "books") addPdfButtons($(".insight-body"));
+    $("#insCopy").addEventListener("click", async () => {
+      await navigator.clipboard.writeText(saved.text);
       toast("הועתק");
-    })
-  );
-  $$("[data-refresh]").forEach((b) =>
-    b.addEventListener("click", () => ({ summary: runSummary, books: runConversationBooks, reminder: runReminder })[b.dataset.refresh]())
-  );
-  $$("[data-fold]").forEach((b) =>
-    b.addEventListener("click", () => {
-      $(`#panel-${b.dataset.fold}`).open = false;
-      scrollDown();
-    })
-  );
-  $$("[data-end]").forEach((b) => b.addEventListener("click", () => (b.dataset.end === "summary" ? runSummary() : runReminder())));
+    });
+    $("#insRefresh").addEventListener("click", () => showInsight(kind, true));
+    return;
+  }
+  openModal(`<h2>${kindDef.title(conv)}</h2><div class="loading-line"><span class="spinner"></span> ${kindDef.loading}</div>`, true);
+  try {
+    conv[kindDef.key] = await kindDef.run(conv);
+  } catch (err) {
+    toast(err.message, true);
+    if (state.current === conv) closeModal();
+    return;
+  }
+  if (state.current === conv && !$("#modalRoot").hidden) showInsight(kind);
 }
 
 function scrollDown() {
@@ -1348,75 +1377,7 @@ async function sendMessage({ opening = false, addSourceIds = [] } = {}) {
   loadState();
 }
 
-async function runSummary() {
-  const conv = state.current;
-  const anchor = $("#panel-summary") || document.createElement("div");
-  if (!anchor.id) {
-    anchor.className = "panel";
-    anchor.id = "panel-summary";
-    $("#msgInner").appendChild(anchor);
-  }
-  anchor.innerHTML = `<div class="loading-line"><span class="spinner"></span> מסכם/ת את השיחה ומחלץ/ת תובנות…</div>`;
-  anchor.scrollIntoView({ behavior: "smooth", block: "start" });
-  try {
-    conv.summary = await api(`/api/conversations/${conv.id}/summary`, { method: "POST" });
-  } catch (err) {
-    toast(err.message, true);
-  }
-  if (state.current === conv) {
-    renderMessages("summary");
-    $("#panel-summary")?.scrollIntoView({ behavior: "smooth", block: "start" });
-  }
-}
-
 const reminderDayLabel = (day) => (day === localDay() ? "היום" : day === shiftDay(localDay(), 1) ? "מחר בבוקר" : dayTitle(day));
-
-async function runReminder() {
-  const conv = state.current;
-  if (!getApiKey()) return openSettings();
-  $(".end-actions")?.remove();
-  const anchor = $("#panel-reminder") || document.createElement("div");
-  if (!anchor.id) {
-    anchor.className = "panel";
-    anchor.id = "panel-reminder";
-    $("#msgInner").appendChild(anchor);
-  }
-  anchor.innerHTML = `<div class="loading-line"><span class="spinner"></span> כותב/ת תזכורת: מסקנות, איך לפעול ואפירמציות…</div>`;
-  anchor.scrollIntoView({ behavior: "smooth", block: "start" });
-  try {
-    const r = await api(`/api/conversations/${conv.id}/reminder`, { method: "POST" });
-    conv.reminder = { text: r.text, createdAt: r.createdAt, id: r.id, forDay: r.forDay };
-    toast(r.forDay === localDay() ? "התזכורת תחכה לך במסך הראשי היום" : "התזכורת תיכנס לכרטיס הבוקר של מחר");
-    loadState();
-  } catch (err) {
-    toast(err.message, true);
-  }
-  if (state.current === conv) {
-    renderMessages("reminder");
-    $("#panel-reminder")?.scrollIntoView({ behavior: "smooth", block: "start" });
-  }
-}
-
-async function runConversationBooks() {
-  const conv = state.current;
-  const anchor = $("#panel-books") || document.createElement("div");
-  if (!anchor.id) {
-    anchor.className = "panel";
-    anchor.id = "panel-books";
-    $("#msgInner").appendChild(anchor);
-  }
-  anchor.innerHTML = `<div class="loading-line"><span class="spinner"></span> מחפש/ת ספרים שמתאימים לנושאי השיחה…</div>`;
-  anchor.scrollIntoView({ behavior: "smooth", block: "start" });
-  try {
-    conv.recommendations = await api("/api/recommendations", { method: "POST", body: { conversationId: conv.id } });
-  } catch (err) {
-    toast(err.message, true);
-  }
-  if (state.current === conv) {
-    renderMessages("books");
-    $("#panel-books")?.scrollIntoView({ behavior: "smooth", block: "start" });
-  }
-}
 
 function sourceCheckLine(sid) {
   const bad = state.sources.find((x) => x.id === sid)?.unreadable;
