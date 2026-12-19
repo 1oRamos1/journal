@@ -1,6 +1,6 @@
 import { readZip, isZip } from "./zip.js";
 import { openPdfViewer } from "./pdfview.js";
-import { api, sendMessage as streamReply, getApiKey, setApiKey, exportBackup, exportSources, readPack, applyPack, storageStatus } from "./backend.js";
+import { api, updateMemory, sendMessage as streamReply, getApiKey, setApiKey, exportBackup, exportSources, readPack, applyPack, storageStatus } from "./backend.js";
 
 // ---------- tiny helpers ----------
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -112,6 +112,7 @@ function renderSidebar() {
   const q = $("#search").value.trim().toLowerCase();
   const route = location.hash;
   const convs = state.conversations
+    .filter((c) => !c.day)
     .filter((c) => !q || c.title.toLowerCase().includes(q))
     .sort((a, b) => (b.pinned - a.pinned) || b.updatedAt.localeCompare(a.updatedAt));
 
@@ -156,7 +157,9 @@ function renderSidebar() {
     .map((t) => `<button class="chip-btn" data-start-template="${t.id}">${esc(t.icon)} ${esc(t.name)}</button>`)
     .join("");
 
-  $$(".nav-item").forEach((b) => b.classList.toggle("active", route === "#/" + b.dataset.view));
+  const navRoute = route.startsWith("#/day/") ? "#/days" : route;
+  $$(".nav-item").forEach((b) => b.classList.toggle("active", navRoute === "#/" + b.dataset.view));
+  $('.nav-item[data-view="memory"]').classList.toggle("has-dot", !!state.memoryError);
   $('.nav-item[data-action="settings"]').classList.toggle("has-dot", backupDue());
 }
 
@@ -168,10 +171,22 @@ const view = $("#view");
 async function route() {
   const hash = location.hash || "#/";
   closeSidebar();
+  await state.flushDay?.();
+  state.flushDay = null;
+  // Leaving a conversation or a journal day: fold what happened there into the memory.
+  if (/^#\/(c|day)\//.test(state.lastRoute || "") && state.lastRoute !== hash) {
+    await loadState().catch(() => {});
+    maybeUpdateMemory();
+  }
+  state.lastRoute = hash;
   state.current = null;
   const m = hash.match(/^#\/c\/(.+)$/);
+  const day = hash.match(/^#\/day\/(\d{4}-\d{2}-\d{2})$/);
   try {
     if (m) await renderChat(m[1]);
+    else if (day) await renderDay(day[1]);
+    else if (hash === "#/days") renderDays();
+    else if (hash === "#/memory") await renderMemory();
     else if (hash === "#/sources") renderSources();
     else if (hash === "#/templates") renderTemplates();
     else if (hash === "#/books") renderBooks();
@@ -212,7 +227,8 @@ function renderHome() {
           : ""
       }
       <div class="welcome-actions">
-        <button class="btn btn-primary" data-action="new-conversation">💬 שיחה חדשה</button>
+        <button class="btn btn-primary" data-go="#/day/${localDay()}">📅 לכתוב ביומן של היום</button>
+        <button class="btn" data-action="new-conversation">💬 שיחה חדשה</button>
         <button class="btn" data-go="#/templates">🗒️ בניית יומן מובנה</button>
         <button class="btn" data-go="#/sources">📚 ${hasSources ? "המקורות שלי" : "הוספת מקור ראשון"}</button>
       </div>
@@ -222,6 +238,224 @@ function renderHome() {
         <div class="card"><div class="n">3</div><b>משוחחים ומסכמים</b><div class="card-meta">שיחה עם מלווה חם, סיכום תובנות בלחיצה, והמלצות לספרים להמשך.</div></div>
       </div>
     </div>`;
+}
+
+// ---------- daily journal ----------
+// Dates are the phone's local date (toISOString would give the UTC date after midnight-ish hours).
+const localDay = (d = new Date()) => d.toLocaleDateString("sv");
+const shiftDay = (day, n) => {
+  const d = new Date(day + "T12:00:00");
+  d.setDate(d.getDate() + n);
+  return localDay(d);
+};
+const dayTitle = (day) => {
+  if (day === localDay()) return "היום";
+  if (day === shiftDay(localDay(), -1)) return "אתמול";
+  return new Date(day + "T12:00:00").toLocaleDateString("he-IL", { weekday: "long", day: "numeric", month: "long" });
+};
+const dayFull = (day) =>
+  new Date(day + "T12:00:00").toLocaleDateString("he-IL", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+
+function renderDays() {
+  setTopTitle("יומן יומי");
+  const days = state.conversations
+    .filter((c) => c.day && (c.entryLength || c.messageCount))
+    .sort((a, b) => b.day.localeCompare(a.day));
+  const todayDone = days.some((c) => c.day === localDay());
+  view.innerHTML = `
+    <div class="page">
+      <div class="page-head">
+        <div><h1>📅 יומן יומי</h1><p class="lead">כל יום דף משלו. כותבים חופשי, ואם רוצים, מדברים על זה עם המלווה.${
+          state.memory?.enabled ? " מה שכותבים נכנס לזיכרון, כדי שהמלווה יכיר/תכיר אותך לאורך זמן." : ""
+        }</p></div>
+        <button class="btn btn-primary" data-go="#/day/${localDay()}">✍️ ${todayDone ? "להמשיך את היום" : "לכתוב על היום"}</button>
+      </div>
+      <div class="field day-jump"><label>יום אחר</label><input class="input" type="date" id="dayPick" max="${localDay()}" value="${localDay()}"></div>
+      ${
+        days.length
+          ? `<div class="day-list">${days
+              .map(
+                (c) => `
+            <button class="card day-card" data-go="#/day/${c.day}">
+              <div class="card-title">${esc(dayTitle(c.day))}<span class="card-meta">${c.day === localDay() || c.day === shiftDay(localDay(), -1) ? " · " + esc(dayFull(c.day)) : ""}</span></div>
+              <div class="card-meta">${esc(c.entryPreview || "(לא נכתב, רק שיחה)")}${(c.entryLength || 0) > 160 ? "…" : ""}</div>
+              ${c.messageCount ? `<div class="card-meta">💬 ${c.messageCount} הודעות בשיחה</div>` : ""}
+            </button>`
+              )
+              .join("")}</div>`
+          : `<div class="card empty-note">עוד אין דפים ביומן. מתחילים בכפתור "לכתוב על היום".</div>`
+      }
+    </div>`;
+  $("#dayPick").addEventListener("change", (e) => e.target.value && (location.hash = "#/day/" + e.target.value));
+}
+
+async function renderDay(day) {
+  if (day > localDay()) {
+    location.hash = "#/day/" + localDay();
+    return;
+  }
+  const data = await api(`/api/days/${day}`);
+  setTopTitle(dayTitle(day) === "היום" ? "היומן של היום" : dayTitle(day));
+  view.innerHTML = `
+    <div class="page day-page">
+      <div class="day-nav">
+        <button class="icon-btn" id="dayPrev" aria-label="היום הקודם">→</button>
+        <div class="day-head"><h1>${esc(dayTitle(day))}</h1><div class="card-meta">${esc(dayFull(day))}</div></div>
+        <button class="icon-btn" id="dayNext" aria-label="היום הבא" ${day >= localDay() ? "disabled" : ""}>←</button>
+      </div>
+      <textarea class="textarea day-entry" id="dayEntry" placeholder="מה היה היום? מה הרגשת? מה נשאר איתך?&#10;&#10;אפשר לכתוב חופשי, כמה שרוצים.">${esc(data.entry)}</textarea>
+      <div class="day-foot">
+        <span class="hint" id="daySaved">${data.entry ? "נשמר" : ""}</span>
+        <button class="btn btn-primary" id="dayTalk">💬 ${data.messageCount ? `להמשיך את השיחה (${data.messageCount})` : "לדבר על היום"}</button>
+      </div>
+    </div>`;
+
+  const box = $("#dayEntry");
+  const saved = $("#daySaved");
+  let timer = null;
+  let last = data.entry;
+  const flush = async () => {
+    clearTimeout(timer);
+    timer = null;
+    const entry = box.value;
+    if (entry === last) return;
+    try {
+      await api(`/api/days/${day}`, { method: "PUT", body: { entry } });
+      last = entry;
+      if (saved.isConnected) saved.textContent = "נשמר";
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
+  state.flushDay = flush;
+  box.addEventListener("input", () => {
+    saved.textContent = "…";
+    clearTimeout(timer);
+    timer = setTimeout(flush, 800);
+  });
+  box.addEventListener("blur", flush);
+  $("#dayPrev").addEventListener("click", () => (location.hash = "#/day/" + shiftDay(day, -1)));
+  $("#dayNext").addEventListener("click", () => (location.hash = "#/day/" + shiftDay(day, 1)));
+  $("#dayTalk").addEventListener("click", async () => {
+    await flush();
+    try {
+      const { id } = await api(`/api/days/${day}/talk`, { method: "POST" });
+      await loadState();
+      location.hash = "#/c/" + id;
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+  if (!data.entry && !matchMedia("(pointer: coarse)").matches) box.focus();
+}
+
+// ---------- memory ----------
+let memoryTimer = null;
+
+// Runs in the background after a conversation or a journal day; failures are kept
+// quiet here (the memory page shows them) and the work simply waits for next time.
+function maybeUpdateMemory(delay = 1500) {
+  clearTimeout(memoryTimer);
+  memoryTimer = setTimeout(async () => {
+    // While a conversation or journal day is open it waits until you leave it (or the app goes to the background).
+    if (document.visibilityState === "visible" && /^#\/(c|day)\//.test(location.hash)) return;
+    await loadState().catch(() => {});
+    if (!getApiKey() || !state.memory?.enabled || !state.memory.pending) return;
+    try {
+      await updateMemory();
+      state.memoryError = null;
+    } catch (err) {
+      state.memoryError = err.message;
+      console.error(err);
+    }
+    await loadState().catch(() => {});
+    if (location.hash === "#/memory") renderMemory();
+  }, delay);
+}
+
+async function renderMemory() {
+  setTopTitle("זיכרון");
+  const mem = await api("/api/memory");
+  view.innerHTML = `
+    <div class="page">
+      <div class="page-head">
+        <div><h1>🧠 זיכרון</h1><p class="lead">מה שהמלווה זוכר/ת עליך משיחות ומהיומן. אחרי כל שיחה או יום ביומן, המלווה מעדכן/ת את זה בעצמו/ה, וכל שיחה חדשה מתחילה מכאן. אפשר לקרוא, לתקן ולמחוק.</p></div>
+      </div>
+      <label class="check memory-toggle"><input type="checkbox" id="memOn" ${mem.enabled ? "checked" : ""}> הזיכרון פעיל</label>
+      ${
+        state.memoryError
+          ? `<div class="card notice">⚠️ העדכון האחרון של הזיכרון נכשל: ${esc(state.memoryError)}</div>`
+          : ""
+      }
+      <div class="card memory-card">
+        <div class="panel-head"><span class="card-meta">${
+          mem.updatedAt ? `עודכן ${esc(fmtDate(mem.updatedAt))}` : "עוד ריק"
+        }${mem.pending ? ` · ${mem.pending} שיחות/ימים עוד לא נכנסו` : ""}</span>
+          <span class="memory-tools">
+            ${mem.enabled && mem.pending ? `<button class="btn btn-sm btn-primary" id="memUpdate">עדכון עכשיו</button>` : ""}
+            <button class="btn btn-sm" id="memEdit">✎ עריכה</button>
+          </span></div>
+        <div id="memBody" class="md">${
+          mem.text.trim()
+            ? md(mem.text)
+            : `<p class="card-meta">${
+                mem.pending
+                  ? "הזיכרון ייבנה מהשיחות והיומן שכבר יש לך. אפשר ללחוץ \"עדכון עכשיו\", או שזה יקרה לבד בפעם הבאה שתצא/י משיחה."
+                  : "אחרי השיחה הראשונה או היום הראשון ביומן, יופיע כאן מה שהמלווה למד/ה עליך."
+              }</p>`
+        }</div>
+      </div>
+      <div class="modal-actions">
+        ${mem.previous ? `<button class="btn btn-sm" id="memUndo">↩ ביטול העדכון האחרון</button>` : ""}
+        ${mem.text.trim() ? `<button class="btn btn-sm btn-danger" id="memClear">מחיקת הזיכרון</button>` : ""}
+      </div>
+      <p class="hint">העדכון נעשה עם מפתח ה-API שלך (בערך סנט-שניים לכל עדכון). הזיכרון שמור רק בטלפון ונכלל בגיבוי.</p>
+    </div>`;
+
+  $("#memOn").addEventListener("change", async (e) => {
+    await api("/api/memory", { method: "PUT", body: { enabled: e.target.checked } });
+    await loadState();
+    renderMemory();
+  });
+  $("#memUpdate")?.addEventListener("click", async (e) => {
+    if (!getApiKey()) return openSettings();
+    e.target.disabled = true;
+    e.target.innerHTML = '<span class="spinner"></span> מעדכן…';
+    try {
+      const r = await updateMemory();
+      state.memoryError = null;
+      toast(r.updated ? "הזיכרון עודכן" : "אין מה לעדכן");
+    } catch (err) {
+      state.memoryError = err.message;
+      toast(err.message, true);
+    }
+    await loadState();
+    renderMemory();
+  });
+  $("#memEdit").addEventListener("click", () => {
+    $("#memBody").innerHTML = `<textarea class="textarea" id="memText" rows="18">${esc(mem.text)}</textarea>
+      <div class="modal-actions"><button class="btn btn-primary" id="memSave">שמירה</button><button class="btn" id="memCancel">ביטול</button></div>`;
+    $("#memEdit").hidden = true;
+    $("#memCancel").addEventListener("click", renderMemory);
+    $("#memSave").addEventListener("click", async () => {
+      await api("/api/memory", { method: "PUT", body: { text: $("#memText").value } });
+      toast("הזיכרון נשמר");
+      await loadState();
+      renderMemory();
+    });
+  });
+  $("#memUndo")?.addEventListener("click", async () => {
+    await api("/api/memory/undo", { method: "POST" });
+    toast("חזרתי לגרסה הקודמת");
+    renderMemory();
+  });
+  $("#memClear")?.addEventListener("click", async () => {
+    if (!confirm("למחוק את כל הזיכרון? השיחות והיומן עצמם לא יימחקו, אבל המלווה לא יזכור/תזכור אותם.")) return;
+    await api("/api/memory", { method: "DELETE" });
+    await loadState();
+    toast("הזיכרון נמחק");
+    renderMemory();
+  });
 }
 
 // ---------- sources ----------
@@ -626,6 +860,11 @@ function openNewConversation(preselectSourceId = null) {
     <h2>שיחה חדשה</h2>
     <div class="field"><label>נושא השיחה (לא חובה)</label><input class="input" id="cTitle" placeholder="למשל: מה מעסיק אותי השבוע"></div>
     <div class="field"><label>תיקייה</label>${folderSelect("cFolder", currentFolder)}</div>
+    ${
+      state.memory?.enabled && state.memory.hasText
+        ? `<label class="check"><input type="checkbox" id="cMemory" checked> 🧠 להשתמש בזיכרון (מה שהמלווה כבר יודע/ת עליך)</label>`
+        : ""
+    }
     <div class="field"><label>מקורות לשיחה</label><span class="hint">המלווה יתבסס/תתבסס על המקורות שתבחרו.</span>
       ${
         sourcesList.length
@@ -654,6 +893,7 @@ function openNewConversation(preselectSourceId = null) {
           title: $("#cTitle").value,
           folderId: $("#cFolder").value || null,
           sourceIds: $$(".checklist input:checked").map((i) => i.value),
+          useMemory: $("#cMemory") ? $("#cMemory").checked : true,
         },
       });
       closeModal();
@@ -694,7 +934,7 @@ async function renderChat(id) {
           <button class="btn btn-sm" id="btnMore" title="אפשרויות">⋯</button>
         </div>
       </div>
-      <div class="chat-sources">${template ? `<span class="source-chip">${esc(template.icon)} ${esc(template.name)}</span>` : ""}${conv.sourceIds
+      <div class="chat-sources">${conv.day ? `<a class="source-chip" href="#/day/${conv.day}">📅 ${esc(dayTitle(conv.day))} · ליומן</a>` : ""}${template ? `<span class="source-chip">${esc(template.icon)} ${esc(template.name)}</span>` : ""}${conv.sourceIds
         .map((s) => `<span class="source-chip">📄 ${esc(sourceName(s))}</span>`)
         .join("")}</div>
       <div class="messages" id="messages"><div class="messages-inner" id="msgInner"></div></div>
@@ -1331,5 +1571,12 @@ document.addEventListener("click", async (e) => {
 // ---------- boot ----------
 await loadState().catch((e) => toast(e.message, true));
 route();
+maybeUpdateMemory(4000);
+document.addEventListener("visibilitychange", async () => {
+  if (document.visibilityState !== "hidden") return;
+  await state.flushDay?.();
+  await loadState().catch(() => {});
+  maybeUpdateMemory(0);
+});
 // Ask the browser not to evict this site's data under storage pressure.
 navigator.storage?.persisted?.().then((done) => done || navigator.storage.persist()).catch(() => {});

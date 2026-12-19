@@ -351,3 +351,19 @@ button { cursor: pointer; }
 .pdf-loading { margin: auto; color: var(--brown); display: flex; gap: 8px; align-items: center; }
 .source-preview.md-preview { white-space: normal; line-height: 1.7; }
 .source-preview.md-preview h1, .source-preview.md-preview h2, .source-preview.md-preview h3 { margin: 14px 0 6px; }
+
+/* daily journal */
+.day-nav { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; }
+.day-head { flex: 1; text-align: center; }
+.day-head h1 { margin: 0; }
+.day-entry { width: 100%; min-height: 48vh; font-size: 17px; line-height: 1.75; resize: vertical; }
+.day-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; }
+.day-list { display: flex; flex-direction: column; gap: 10px; }
+.day-card { text-align: start; width: 100%; cursor: pointer; font: inherit; color: inherit; }
+.day-card .card-meta { white-space: pre-line; }
+.day-jump { max-width: 220px; }
+a.source-chip { text-decoration: none; color: inherit; }
+/* memory */
+.memory-toggle { margin: 0 0 12px; }
+.memory-card .panel-head { flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.memory-tools { display: flex; gap: 6px; }

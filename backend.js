@@ -76,8 +76,10 @@ async function idb(store, mode, fn) {
   }
 }
 
-const emptyDb = () => ({ sources: [], folders: [], templates: [], conversations: [] });
+const emptyMemory = () => ({ text: "", enabled: true, updatedAt: null, previous: null });
+const emptyDb = () => ({ sources: [], folders: [], templates: [], conversations: [], memory: emptyMemory() });
 let db = { ...emptyDb(), ...((await idb("state", "readonly", (s) => s.get("db"))) || {}) };
+db.memory = { ...emptyMemory(), ...db.memory };
 
 export let lastSaveError = null;
 let saveChain = Promise.resolve();
@@ -161,6 +163,61 @@ ${questions}
     template.instructions ? `\n\nהנחיות נוספות מהמשתמש/ת:\n${template.instructions}` : ""
   }`;
 }
+
+const HEB_DAY = (day) =>
+  new Date(day + "T12:00:00").toLocaleDateString("he-IL", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+
+function dailySystem(day) {
+  return `${BASE_SYSTEM}
+
+## יומן יומי: ${HEB_DAY(day)}
+זו שיחה על היום של המשתמש/ת. בדרך כלל ההודעה הראשונה היא מה שכתב/ה ביומן היום.
+- פתח/י בשיקוף קצר וחם של מה שנכתב: מה בולט, מה מרגיש חשוב. בלי לחזור על הכל.
+- שאל/י שאלה אחת שעוזרת להעמיק במה שנראה הכי משמעותי היום.
+- אם לא נכתב כלום, שאל/י בפשטות איך היה היום ומה נשאר איתו/ה ממנו.
+- אם יש בזיכרון משהו רלוונטי מימים קודמים (מטרה, קושי שחוזר, משהו שהיה אמור לקרות), אפשר לקשר אליו בעדינות.`;
+}
+
+// What Claude already knows from earlier conversations. It is frozen into each
+// conversation's system prompt when the conversation starts.
+function withMemory(system, useMemory = true) {
+  const m = db.memory;
+  if (!useMemory || !m.enabled || !m.text.trim()) return system;
+  return `${system}
+
+## זיכרון: מה שאת/ה כבר יודע/ת על המשתמש/ת משיחות קודמות
+את/ה כתבת את הזיכרון הזה בעצמך אחרי שיחות קודמות, והמשתמש/ת יכול/ה לקרוא ולערוך אותו.
+- השתמש/י בו בטבעיות, כמו מי שמכיר/ה את האדם: בלי לצטט אותו ובלי לפרט את כל מה שאת/ה יודע/ת.
+- אל תשאל/י שוב על מה שכבר ידוע. אם נראה שמשהו השתנה, שאל/י בעדינות.
+
+<זיכרון>
+${m.text.trim()}
+</זיכרון>`;
+}
+
+const MEMORY_SYSTEM = `את/ה מנהל/ת את "הזיכרון" של מלווה רגשי/ת באפליקציית יומן אישי: מסמך קצר שהמלווה קורא/ת בתחילת כל שיחה, כדי להכיר את המשתמש/ת ולהמשיך מאיפה שהפסיקו.
+המשתמש/ת רואה את המסמך ויכול/ה לערוך אותו, אז הוא צריך להיות מדויק, מכבד ונעים לקריאה.
+
+תקבל/י את הזיכרון הנוכחי וחומר חדש (רשומות יומן ושיחות). החזר/י את הזיכרון המעודכן כולו, ורק אותו: בלי הקדמה ובלי הסברים.
+
+מבנה (Markdown, בעברית; כותרת שאין לה עדיין תוכן - השמט/י):
+## מי אני
+## מה חשוב לי ומטרות
+## אנשים משמעותיים
+## נושאים ודפוסים שחוזרים
+## מה עוזר לי
+## אירועים חשובים
+## הימים האחרונים
+
+כללים:
+- כתוב/כתבי בגוף ראשון, כאילו המשתמש/ת כותב/ת על עצמו/ה ("אני עובד בהייטק", "חשוב לי..."), באותו מין דקדוקי שהמשתמש/ת משתמש/ת בו. אם לא ידוע - צורה ניטרלית.
+- רק מה שהמשתמש/ת אמר/ה או כתב/ה בעצמו/ה. בלי להמציא, בלי אבחנות ובלי פרשנויות של המלווה.
+- נקודות קצרות. עדכן/י נקודה קיימת במקום להוסיף כפילות; אם משהו השתנה - כתוב/כתבי את המצב העדכני.
+- "אירועים חשובים": עם תאריך, רק דברים משמעותיים לאורך זמן.
+- "הימים האחרונים": שורה או שתיים לכל תאריך (הכי חדש למעלה), עד 14 ימים. מה שישן יותר - אם הוא חשוב, העבר/י אותו לחלק המתאים, ואחרת השמט/י.
+- שמור/י על מה שהמשתמש/ת ערך/ה או כתב/ה בזיכרון בעצמו/ה, אלא אם החומר החדש סותר אותו.
+- פרטים רגישים במיוחד (בריאות, מיניות, טראומה): רק אם הם חשובים כדי ללוות היטב, ובניסוח עדין.
+- הזיכרון כולו קצר: עד כ-1,200 מילים.`;
 
 // ---------- sources from a link ----------
 
@@ -359,6 +416,127 @@ async function oneShot({ system, content, effort = "medium" }) {
   return textOf(message);
 }
 
+// ---------- daily journal ----------
+
+const dayConv = (day) => db.conversations.find((c) => c.day === day);
+
+function newDayConv(day) {
+  const conv = {
+    id: id(),
+    day,
+    entry: "",
+    title: `יומן · ${new Date(day + "T12:00:00").toLocaleDateString("he-IL")}`,
+    folderId: null,
+    sourceIds: [],
+    templateId: null,
+    system: withMemory(dailySystem(day)),
+    createdAt: now(),
+    updatedAt: now(),
+    messages: [],
+    summary: null,
+    recommendations: null,
+  };
+  db.conversations.push(conv);
+  return conv;
+}
+
+// ---------- memory ----------
+
+// Conversations and journal days with something new since they last went into the memory.
+function memoryPending() {
+  if (!db.memory.enabled) return [];
+  return db.conversations.filter((c) => {
+    const newMessages = c.messages.slice(c.memorizedCount || 0).some((m) => m.role === "assistant");
+    const newEntry = c.day && (c.entry || "").trim() && c.entry !== (c.memorizedEntry ?? "");
+    return newMessages || newEntry;
+  });
+}
+
+function markMemorized(c, snap = { count: c.messages.length, entry: c.entry }) {
+  c.memorizedCount = snap.count;
+  if (c.day) c.memorizedEntry = snap.entry || "";
+}
+
+function materialFor(c) {
+  const from = c.memorizedCount || 0;
+  const date = new Date(c.day ? c.day + "T12:00:00" : c.updatedAt).toLocaleDateString("he-IL");
+  const parts = [];
+  if (c.day && (c.entry || "").trim() && c.entry !== (c.memorizedEntry ?? "")) {
+    parts.push(c.memorizedEntry ? `היומן של היום (עודכן; הגרסה הקודמת כבר בזיכרון):\n${c.entry}` : `היומן של היום:\n${c.entry}`);
+  }
+  const ctx = Math.min(2, from);
+  if (c.messages.slice(from).some((m) => m.role === "assistant")) {
+    const lines = c.messages
+      .slice(from - ctx)
+      .map((m, i) => ({ m, old: i < ctx }))
+      .filter(({ m }) => !(m.hidden && c.day)) // a day's hidden opener repeats the journal entry
+      .map(({ m, old }) => `${old ? "(הקשר, כבר בזיכרון) " : ""}${m.role === "user" ? "אני" : "המלווה"}: ${m.content}`);
+    if (lines.length) parts.push(`שיחה:\n${lines.join("\n\n")}`);
+  }
+  return parts.length ? `### ${c.day ? "יומן יומי" : `שיחה: ${c.title}`} · ${date}\n${parts.join("\n\n")}` : "";
+}
+
+let memoryRun = null;
+
+// Folds everything new into the memory. Safe to call often: it does nothing when
+// nothing is pending, never runs twice at once, and work that fails stays pending.
+export function updateMemory() {
+  if (!memoryRun) memoryRun = runMemoryUpdate().finally(() => (memoryRun = null));
+  return memoryRun;
+}
+
+async function runMemoryUpdate() {
+  let updated = 0;
+  for (let round = 0; round < 5; round++) {
+    const pending = memoryPending().sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
+    if (!pending.length || !getApiKey()) break;
+    // Keep each request a reasonable size; whatever doesn't fit goes in the next round.
+    const batch = [];
+    let size = 0;
+    for (const c of pending) {
+      const text = materialFor(c);
+      const snap = { count: c.messages.length, entry: c.entry };
+      if (!text) {
+        markMemorized(c, snap);
+        continue;
+      }
+      if (batch.length && size + text.length > 120000) break;
+      batch.push({ c, text: text.slice(-150000), snap });
+      size += text.length;
+    }
+    if (!batch.length) {
+      await save();
+      break;
+    }
+    const before = db.memory.text;
+    const textOut = await oneShot({
+      system: MEMORY_SYSTEM,
+      content: `היום: ${HEB_DAY(new Date().toLocaleDateString("sv"))}
+
+<זיכרון_נוכחי>
+${before.trim() || "(ריק - זו הפעם הראשונה)"}
+</זיכרון_נוכחי>
+
+<חומר_חדש>
+${batch.map((b) => b.text).join("\n\n")}
+</חומר_חדש>
+
+החזר/י את הזיכרון המעודכן כולו.`,
+    });
+    const next = textOut.replace(/^```(?:markdown)?\s*|\s*```$/g, "").trim();
+    if (!next) fail("עדכון הזיכרון חזר ריק");
+    // If the person edited the memory meanwhile, keep their version and try again later.
+    if (db.memory.text !== before) continue;
+    db.memory.previous = { text: before, updatedAt: db.memory.updatedAt };
+    db.memory.text = next;
+    db.memory.updatedAt = now();
+    for (const b of batch) markMemorized(b.c, b.snap);
+    await save();
+    updated += batch.length;
+  }
+  return { updated, pending: memoryPending().length };
+}
+
 // ---------- handlers (same routes the UI used with the old server) ----------
 
 function cleanTemplate(body) {
@@ -378,11 +556,89 @@ const routes = [
     sources: db.sources,
     folders: db.folders,
     templates: db.templates,
-    conversations: db.conversations.map(({ messages, ...c }) => ({
+    conversations: db.conversations.map(({ messages, system, entry, ...c }) => ({
       ...c,
       messageCount: messages.filter((m) => !m.hidden).length,
+      ...(c.day ? { entryPreview: (entry || "").slice(0, 160), entryLength: (entry || "").trim().length } : {}),
     })),
+    memory: {
+      enabled: db.memory.enabled,
+      hasText: !!db.memory.text.trim(),
+      updatedAt: db.memory.updatedAt,
+      pending: memoryPending().length,
+    },
   })],
+
+  // ----- daily journal: one conversation per day -----
+  ["GET", /^\/api\/days\/(\d{4}-\d{2}-\d{2})$/, ([day]) => {
+    const conv = dayConv(day);
+    return conv ? { id: conv.id, day, entry: conv.entry || "", messageCount: conv.messages.filter((m) => !m.hidden).length } : { day, entry: "", messageCount: 0 };
+  }],
+
+  ["PUT", /^\/api\/days\/(\d{4}-\d{2}-\d{2})$/, async ([day], body) => {
+    const conv = dayConv(day) || newDayConv(day);
+    const entry = String(body.entry ?? "");
+    if (entry !== conv.entry) {
+      conv.entry = entry;
+      conv.updatedAt = now();
+      await save();
+    }
+    return { id: conv.id };
+  }],
+
+  // Opens the day's conversation; what was written (or changed) since gets handed to the companion.
+  ["POST", /^\/api\/days\/(\d{4}-\d{2}-\d{2})\/talk$/, async ([day]) => {
+    const conv = dayConv(day) || newDayConv(day);
+    const entry = (conv.entry || "").trim();
+    const fresh = !conv.messages.length;
+    // The day's page can be written long before the talk: start the talk with today's memory.
+    if (fresh) conv.system = withMemory(dailySystem(day));
+    if (fresh || (entry && entry !== conv.talkedEntry)) {
+      const content = fresh
+        ? entry
+          ? `זה מה שכתבתי היום ביומן:\n\n${entry}`
+          : "בוא/י נדבר על היום שלי."
+        : `עדכנתי את היומן של היום. זה מה שכתוב בו עכשיו:\n\n${entry}`;
+      conv.messages.push({ role: "user", content, hidden: true, ts: now() });
+      conv.talkedEntry = entry;
+      conv.updatedAt = now();
+      await save();
+    }
+    return { id: conv.id };
+  }],
+
+  // ----- memory -----
+  ["GET", /^\/api\/memory$/, () => ({ ...db.memory, pending: memoryPending().length })],
+
+  ["PUT", /^\/api\/memory$/, async (_, body) => {
+    if ("text" in body && body.text !== db.memory.text) {
+      db.memory.previous = { text: db.memory.text, updatedAt: db.memory.updatedAt };
+      db.memory.text = String(body.text);
+      db.memory.updatedAt = now();
+    }
+    if ("enabled" in body) db.memory.enabled = !!body.enabled;
+    await save();
+    return { ...db.memory, pending: memoryPending().length };
+  }],
+
+  ["POST", /^\/api\/memory\/undo$/, async () => {
+    const prev = db.memory.previous || fail("אין גרסה קודמת לחזור אליה");
+    db.memory.previous = { text: db.memory.text, updatedAt: db.memory.updatedAt };
+    db.memory.text = prev.text;
+    db.memory.updatedAt = prev.updatedAt;
+    await save();
+    return { ...db.memory, pending: memoryPending().length };
+  }],
+
+  ["DELETE", /^\/api\/memory$/, async () => {
+    db.memory.previous = { text: db.memory.text, updatedAt: db.memory.updatedAt };
+    db.memory.text = "";
+    db.memory.updatedAt = now();
+    // What was said until now stays out of the memory.
+    for (const c of db.conversations) markMemorized(c);
+    await save();
+    return { ...db.memory, pending: 0 };
+  }],
 
   ["POST", /^\/api\/sources$/, async (_, fd) => {
     const src = { id: id(), createdAt: now() };
@@ -532,7 +788,7 @@ const routes = [
       sourceIds,
       templateId: template?.id || null,
       // Frozen at creation so later template edits don't rewrite this conversation's prompt.
-      system: template ? journalSystem(template) : BASE_SYSTEM,
+      system: withMemory(template ? journalSystem(template) : BASE_SYSTEM, body.useMemory !== false),
       createdAt: now(),
       updatedAt: now(),
       messages: [],
@@ -795,6 +1051,7 @@ export async function applyPack(data) {
   if (!data.db) throw new Error("קובץ הגיבוי פגום");
   await putAll(Object.keys(data.files || {}));
   db = { ...emptyDb(), ...data.db };
+  db.memory = { ...emptyMemory(), ...db.memory };
   await save();
   return { kind: "backup" };
 }
