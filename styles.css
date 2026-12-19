@@ -349,3 +349,5 @@ button { cursor: pointer; }
 .pdf-page { flex-shrink: 0; background: #fff; box-shadow: 0 1px 4px rgba(62, 42, 28, .18); max-width: 100%; }
 .pdf-page canvas { width: 100%; height: 100%; display: block; }
 .pdf-loading { margin: auto; color: var(--brown); display: flex; gap: 8px; align-items: center; }
+.source-preview.md-preview { white-space: normal; line-height: 1.7; }
+.source-preview.md-preview h1, .source-preview.md-preview h2, .source-preview.md-preview h3 { margin: 14px 0 6px; }

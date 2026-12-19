@@ -430,7 +430,9 @@ async function viewSource(id) {
     URL.revokeObjectURL(url);
     return openPdfViewer(s.title, data);
   }
-  openModal(`<h2>${esc(s.title)}</h2><div class="source-preview">${esc(text)}</div>
+  // Markdown (.md files, and text that is written in markdown) is shown formatted.
+  const isMd = s.format === "md" || /^#{1,6} \S|^\s*[-*] \S.*\n\s*[-*] \S|\*\*\S[^*\n]*\*\*/m.test(text.slice(0, 20000));
+  openModal(`<h2>${esc(s.title)}</h2>${isMd ? `<div class="source-preview md-preview">${md(text)}</div>` : `<div class="source-preview">${esc(text)}</div>`}
     <div class="modal-actions"><button class="btn" data-action="close-modal">סגירה</button></div>`, true);
 }
 

@@ -422,6 +422,7 @@ const routes = [
         src.type = "text";
         await putFile(src.id, new TextDecoder().decode(buf));
         src.size = file.size;
+        if (/\.(md|markdown)$/i.test(file.name)) src.format = "md";
       }
     } else if (fd.get("url")) {
       const link = await fetchLink(String(fd.get("url")).trim());
