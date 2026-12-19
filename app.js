@@ -1,8 +1,8 @@
-import { readZip, isZip } from "./zip.js?v=202612191559";
-export const APP_VERSION = "202612191559";
-import { openPdfViewer } from "./pdfview.js?v=202612191559";
-import { METHODS } from "./methods.js?v=202612191559";
-import { api, updateMemory, checkPdfs, sendMessage as streamReply, getApiKey, setApiKey, exportBackup, exportSources, readPack, applyPack, storageStatus } from "./backend.js?v=202612191559";
+import { readZip, isZip } from "./zip.js?v=202612191610";
+export const APP_VERSION = "202612191610";
+import { openPdfViewer } from "./pdfview.js?v=202612191610";
+import { METHODS } from "./methods.js?v=202612191610";
+import { api, updateMemory, checkPdfs, sendMessage as streamReply, getApiKey, setApiKey, exportBackup, exportSources, readPack, applyPack, storageStatus } from "./backend.js?v=202612191610";
 
 // ---------- tiny helpers ----------
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -1161,6 +1161,7 @@ async function renderChat(id) {
         <div class="chat-tools">
           <button class="btn btn-sm btn-soft" id="btnSummary" title="סיכום, נקודות, מסקנות והארות">📝 סיכום<span class="hide-mobile"> ותובנות</span></button>
           <button class="btn btn-sm btn-soft" id="btnBooks" title="המלצות לספרים לפי השיחה">📖 ספרים</button>
+          <button class="btn btn-sm btn-soft" id="btnReminder" title="תזכורת לבוקר: מסקנות, איך לפעול ואפירמציות">☀️ ${new Date().getHours() >= 12 ? "למחר" : "להיום"}</button>
           <button class="btn btn-sm" id="btnSources" title="מקורות השיחה">📎 מקורות<span class="hide-mobile"> (${conv.sourceIds.length})</span></button>
           <button class="btn btn-sm" id="btnMore" title="אפשרויות">⋯</button>
         </div>
@@ -1207,6 +1208,7 @@ async function renderChat(id) {
   $("#send").addEventListener("click", () => sendMessage());
   $("#btnSummary").addEventListener("click", () => showInsight("summary"));
   $("#btnBooks").addEventListener("click", () => showInsight("books"));
+  $("#btnReminder").addEventListener("click", () => showInsight("reminder"));
   $("#btnSources").addEventListener("click", () => openConversationSources());
   $("#chipSources")?.addEventListener("click", () => openConversationSources());
   $("#btnMore").addEventListener("click", () => openConversationMenu());
@@ -1231,18 +1233,8 @@ function renderMessages() {
   let html = visible.length
     ? visible.map(msgHtml).join("")
     : `<div class="empty-chat"><div class="big">🕯️</div><p>זה מקום בטוח. אפשר להתחיל מכל מקום - מה שעל הלב עכשיו.</p></div>`;
-  if (visible.some((m) => m.role === "assistant")) {
-    html += `<div class="end-actions"><span>סיימת לעכשיו?</span>
-      <button class="btn btn-sm btn-soft" data-end="summary">📝 סיכום ותובנות</button>
-      <button class="btn btn-sm btn-primary" data-end="reminder">☀️ תזכורת ${new Date().getHours() >= 12 ? "למחר בבוקר" : "להיום"}</button></div>`;
-  }
   inner.innerHTML = html;
-  bindPanelButtons();
   scrollDown();
-}
-
-function bindPanelButtons() {
-  $$("[data-end]").forEach((b) => b.addEventListener("click", () => showInsight(b.dataset.end)));
 }
 
 // Summary, book recommendations and the reminder open over the chat (from the buttons at

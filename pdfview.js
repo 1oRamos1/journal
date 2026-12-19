@@ -6,7 +6,7 @@ let pdfjs;
 
 async function loadPdfjs() {
   if (!pdfjs) {
-    pdfjs = await import("./vendor/pdfjs/pdf.min.mjs?v=202612191559");
+    pdfjs = await import("./vendor/pdfjs/pdf.min.mjs?v=202612191610");
     pdfjs.GlobalWorkerOptions.workerSrc = BASE + "pdf.worker.min.mjs";
   }
   return pdfjs;
