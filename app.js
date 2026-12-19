@@ -1,4 +1,4 @@
-import { api, sendMessage as streamReply, getApiKey, setApiKey, exportBackup, exportSources, readPack, applyPack } from "./backend.js";
+import { api, sendMessage as streamReply, getApiKey, setApiKey, exportBackup, exportSources, readPack, applyPack, storageStatus } from "./backend.js";
 
 // ---------- tiny helpers ----------
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -1053,6 +1053,7 @@ function openSettings() {
       ${key ? `<button class="btn btn-danger" id="sClear">מחיקת המפתח מהמכשיר</button>` : ""}
     </div>
     <hr style="border:0;border-top:1px solid var(--line);margin:22px 0 16px">
+    <div class="field"><label>מה שמור במכשיר הזה</label><span class="hint" id="sStatus">בודק…</span></div>
     <div class="field"><label>גיבוי ושחזור</label>
       <span class="hint">כל היומנים, השיחות והמקורות שמורים במכשיר הזה בלבד. כדאי לשמור גיבוי ב-iCloud או ב-Google Drive מדי פעם. בעזרת הקובץ אפשר גם להעביר הכול למכשיר אחר.</span>
       <span class="hint"><b>${lastBackupText()}</b></span></div>
@@ -1084,6 +1085,14 @@ function openSettings() {
     }
   });
   $("#sTransfer").addEventListener("click", openTransferSources);
+  storageStatus().then((st) => {
+    const when = st.lastSavedAt ? fmtDate(st.lastSavedAt) : "עוד לא";
+    const keep = st.persisted === true ? "האחסון מוגן ממחיקה אוטומטית" : st.persisted === false ? "הדפדפן עדיין לא אישר אחסון קבוע" : "";
+    $("#sStatus").innerHTML = `${st.sources} מקורות · ${st.conversations} שיחות · ${st.templates} יומנים מובנים · ${fmtSize(st.used)}<br>
+      שמירה אחרונה: ${esc(when)}${keep ? ` · ${keep}` : ""}${
+        st.error ? `<br><b style="color:var(--danger)">השמירה האחרונה נכשלה: ${esc(st.error)}</b>` : ""
+      }`;
+  });
   $("#sImport").addEventListener("change", async (e) => {
     const files = [...e.target.files];
     e.target.value = "";

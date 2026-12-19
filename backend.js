@@ -24,35 +24,93 @@ function client() {
 
 // ---------- IndexedDB ----------
 
-const dbPromise = new Promise((resolve, reject) => {
-  const req = indexedDB.open("journal", 1);
-  req.onupgradeneeded = () => {
-    req.result.createObjectStore("state");
-    req.result.createObjectStore("files");
-  };
-  req.onsuccess = () => resolve(req.result);
-  req.onerror = () => reject(req.error);
-});
+// iOS (Safari and Chrome alike) can drop the IndexedDB connection while the app
+// sits in the background; after that every transaction on the old connection
+// fails. So the connection is reopened whenever it closes or a transaction fails.
+let dbPromise = null;
+function openDb() {
+  dbPromise = new Promise((resolve, reject) => {
+    const req = indexedDB.open("journal", 1);
+    req.onupgradeneeded = () => {
+      req.result.createObjectStore("state");
+      req.result.createObjectStore("files");
+    };
+    req.onsuccess = () => {
+      const database = req.result;
+      database.onclose = () => (dbPromise = null);
+      database.onversionchange = () => {
+        database.close();
+        dbPromise = null;
+      };
+      resolve(database);
+    };
+    req.onerror = () => reject(req.error);
+    req.onblocked = () => reject(new Error("האחסון תפוס. סגרו לשוניות אחרות של היומן ונסו שוב."));
+  });
+  dbPromise.catch(() => (dbPromise = null));
+  return dbPromise;
+}
 
-async function idb(store, mode, fn) {
-  const database = await dbPromise;
+function runTx(database, store, mode, fn) {
   return new Promise((resolve, reject) => {
     const tx = database.transaction(store, mode);
     const req = fn(tx.objectStore(store));
     tx.oncomplete = () => resolve(req?.result);
     tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error || new Error("שמירה נכשלה (ייתכן שאין מספיק מקום בדפדפן)"));
+    tx.onabort = () => reject(tx.error || new Error("שמירה נכשלה (ייתכן שאין מספיק מקום במכשיר)"));
   });
+}
+
+async function idb(store, mode, fn) {
+  try {
+    return await runTx(await (dbPromise || openDb()), store, mode, fn);
+  } catch (err) {
+    if (err?.name === "QuotaExceededError") throw new Error("אין מספיק מקום במכשיר לשמירה.");
+    // Most likely a dropped connection: open a fresh one and try once more.
+    try {
+      (await dbPromise)?.close();
+    } catch {}
+    dbPromise = null;
+    return runTx(await openDb(), store, mode, fn);
+  }
 }
 
 const emptyDb = () => ({ sources: [], folders: [], templates: [], conversations: [] });
 let db = { ...emptyDb(), ...((await idb("state", "readonly", (s) => s.get("db"))) || {}) };
 
+export let lastSaveError = null;
 let saveChain = Promise.resolve();
 function save() {
   const snapshot = structuredClone(db);
-  saveChain = saveChain.then(() => idb("state", "readwrite", (s) => s.put(snapshot, "db")));
-  return saveChain;
+  // A failed save must not block the ones after it.
+  const attempt = saveChain
+    .catch(() => {})
+    .then(() => idb("state", "readwrite", (s) => s.put(snapshot, "db")))
+    .then(() => {
+      lastSaveError = null;
+      localStorage.setItem("lastSavedAt", now());
+    })
+    .catch((err) => {
+      lastSaveError = err;
+      throw new Error("השמירה במכשיר נכשלה: " + (err?.message || err));
+    });
+  saveChain = attempt;
+  return attempt;
+}
+
+// Shown in settings, to see that data is really kept on this device.
+export async function storageStatus() {
+  const persisted = (await navigator.storage?.persisted?.()) ?? null;
+  const est = (await navigator.storage?.estimate?.()) || {};
+  return {
+    persisted,
+    used: est.usage || 0,
+    sources: db.sources.filter((s) => !s.archived).length,
+    conversations: db.conversations.length,
+    templates: db.templates.length,
+    lastSavedAt: localStorage.getItem("lastSavedAt"),
+    error: lastSaveError?.message || null,
+  };
 }
 const putFile = (fid, data) => idb("files", "readwrite", (s) => s.put(data, fid));
 const getFile = (fid) => idb("files", "readonly", (s) => s.get(fid));
