@@ -1,8 +1,8 @@
-import { readZip, isZip } from "./zip.js?v=202612191610";
-export const APP_VERSION = "202612191610";
-import { openPdfViewer } from "./pdfview.js?v=202612191610";
-import { METHODS } from "./methods.js?v=202612191610";
-import { api, updateMemory, checkPdfs, sendMessage as streamReply, getApiKey, setApiKey, exportBackup, exportSources, readPack, applyPack, storageStatus } from "./backend.js?v=202612191610";
+import { readZip, isZip } from "./zip.js?v=202612191617";
+export const APP_VERSION = "202612191617";
+import { openPdfViewer } from "./pdfview.js?v=202612191617";
+import { METHODS } from "./methods.js?v=202612191617";
+import { api, updateMemory, checkPdfs, sendMessage as streamReply, getApiKey, setApiKey, exportBackup, exportSources, readPack, applyPack, storageStatus } from "./backend.js?v=202612191617";
 
 // ---------- tiny helpers ----------
 const $ = (sel, root = document) => root.querySelector(sel);

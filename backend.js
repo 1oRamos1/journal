@@ -1,8 +1,8 @@
 // Runs entirely in the browser: data lives in IndexedDB on this device,
 // and Claude is called directly with the user's own API key.
-import Anthropic from "./vendor/anthropic.js?v=202612191610";
-import { isZip, docxToText } from "./zip.js?v=202612191610";
-import { pdfToText, pdfPages, indexSource, indexed, search, forget } from "./library.js?v=202612191610";
+import Anthropic from "./vendor/anthropic.js?v=202612191617";
+import { isZip, docxToText } from "./zip.js?v=202612191617";
+import { pdfToText, pdfPages, indexSource, indexed, search, forget } from "./library.js?v=202612191617";
 
 const MODEL = "claude-opus-5-5";
 // On a safety-classifier refusal, the API re-runs the request on a fallback model.
