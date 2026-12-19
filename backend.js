@@ -2,6 +2,7 @@
 // and Claude is called directly with the user's own API key.
 import Anthropic from "./vendor/anthropic.js";
 import { isZip, docxToText } from "./zip.js";
+import { pdfToText, indexSource, indexed, search, forget } from "./library.js";
 
 const MODEL = "claude-opus-5-5";
 // On a safety-classifier refusal, the API re-runs the request on a fallback model.
@@ -80,6 +81,7 @@ const emptyMemory = () => ({ text: "", enabled: true, updatedAt: null, previous:
 const emptyDb = () => ({ sources: [], folders: [], templates: [], conversations: [], memory: emptyMemory(), reminders: [] });
 let db = { ...emptyDb(), ...((await idb("state", "readonly", (s) => s.get("db"))) || {}) };
 db.memory = { ...emptyMemory(), ...db.memory };
+fixTitles();
 
 export let lastSaveError = null;
 let saveChain = Promise.resolve();
@@ -339,7 +341,15 @@ function niceTitle(fileName) {
   try {
     if (/%[0-9a-f]{2}/i.test(t)) t = decodeURIComponent(t);
   } catch {}
-  return t.replace(/_/g, " ").replace(/\s+/g, " ").trim() || fileName;
+  return cleanTitle(t.replace(/_/g, " ")) || fileName;
+}
+
+// A "%20" that lost its "%" on the way leaves "Shadow 20Work 20Worksheet".
+function cleanTitle(t) {
+  return t.replace(/(^|\s)20(?=[A-Za-z\u0590-\u05ff])/g, "$1 ").replace(/\s+/g, " ").trim();
+}
+function fixTitles() {
+  for (const src of db.sources) if (/(^|\s)20[A-Za-z\u0590-\u05ff]/.test(src.title)) src.title = cleanTitle(src.title);
 }
 
 function toBase64(buf) {
@@ -372,20 +382,134 @@ async function documentBlocks(sourceIds) {
   return blocks;
 }
 
+// ---------- big libraries ----------
+// Whole sources go with the conversation only while they fit comfortably in one
+// request. Past that the conversation becomes a "library" conversation: every
+// message of the user gets the passages of the sources most related to it.
+
+const FULL_TOKENS = 150000; // estimated tokens of sources sent whole
+const FULL_BYTES = 20 * 1024 * 1024; // the request limit is 32MB, base64 adds a third
+const FULL_PAGES = 500; // PDF pages sent whole (the limit is 600)
+const PASSAGE_CHARS = 26000; // passages per message
+
+// Text of a source, extracted once and kept on the device next to the file.
+async function sourceText(src) {
+  if (src.type !== "pdf") return (await getFile(src.id)) || "";
+  const cached = src.pages != null && (await getFile(src.id + ":text"));
+  if (typeof cached === "string") return cached;
+  const data = await getFile(src.id);
+  if (data == null) return "";
+  const text = await pdfToText(data, (n) => (src.pages = n));
+  await putFile(src.id + ":text", text);
+  src.chars = text.length;
+  return text;
+}
+
+async function sourceStats(src, onStatus) {
+  if (src.chars == null || (src.type === "pdf" && src.pages == null)) {
+    onStatus?.(`קורא/ת את "${src.title}"…`);
+    const text = await sourceText(src);
+    src.chars = text.length;
+  }
+  const bytes = src.size || src.chars * 2;
+  const tokens = src.type === "pdf" ? src.pages * 1800 + src.chars / 4 : src.chars / 3;
+  return { tokens, bytes, pages: src.type === "pdf" ? src.pages : 0 };
+}
+
+async function fitsWhole(sourceIds, onStatus) {
+  let tokens = 0;
+  let bytes = 0;
+  let pages = 0;
+  for (const sid of sourceIds) {
+    const src = find("sources", sid);
+    if (!src) continue;
+    const st = await sourceStats(src, onStatus);
+    tokens += st.tokens;
+    bytes += st.bytes;
+    pages += st.pages;
+  }
+  return tokens <= FULL_TOKENS && bytes <= FULL_BYTES && pages <= FULL_PAGES;
+}
+
+async function ensureIndexed(sourceIds, onStatus) {
+  const list = sourceIds.map((sid) => find("sources", sid)).filter(Boolean);
+  let n = 0;
+  for (const src of list) {
+    n++;
+    if (indexed(src.id)) continue;
+    onStatus?.(`מכין/ה את הספרייה (${n} מתוך ${list.length}): ${src.title}`);
+    await new Promise((r) => setTimeout(r)); // let the status show
+    indexSource(src.id, await sourceText(src));
+  }
+}
+
+// Decide how the conversation's sources travel, and pick passages for the newest message.
+async function prepareSources(conv, onStatus) {
+  const ids = validSources(conv.sourceIds);
+  if (!ids.length) return;
+  if (conv.mode !== "library" && !(await fitsWhole(ids, onStatus))) conv.mode = "library";
+  if (conv.mode !== "library") {
+    conv.mode = "full";
+    return;
+  }
+  const last = conv.messages.at(-1);
+  if (last?.role !== "user" || last.passages) return;
+  await ensureIndexed(ids, onStatus);
+  onStatus?.("מחפש/ת קטעים רלוונטיים במקורות…");
+  const prev = [...conv.messages].reverse().find((m) => m.role === "assistant");
+  const terms = [last.content, last.content, conv.entry || "", (prev?.content || "").slice(-1500)];
+  const hits = search(ids, terms, { limit: 24, perSource: 6 });
+  const passages = [];
+  let total = 0;
+  for (const h of hits) {
+    const text = indexed(h.sid).chunks[h.i];
+    if (total + text.length > PASSAGE_CHARS) continue;
+    total += text.length;
+    passages.push({ sid: h.sid, i: h.i, text });
+  }
+  last.passages = passages;
+  onStatus?.(null);
+}
+
+function libraryCatalog(conv) {
+  const lines = validSources(conv.sourceIds).map((sid) => {
+    const src = find("sources", sid);
+    return `- ${src.title}${src.description ? ` — ${src.description}` : ""}`;
+  });
+  return `<ספרייה>
+המקורות שנבחרו לשיחה הזו גדולים מכדי לצרף אותם במלואם, ולכן לכל הודעה שלי מצורפים הקטעים מתוכם שהכי קשורים אליה (נבחרו בחיפוש אוטומטי). אלה המקורות:
+${lines.join("\n")}
+כשאת/ה מסתמכ/ת על מקור, הסתמכ/י על הקטעים המצורפים וציין/י מאיזה ספר הם. אם הקטעים לא עונים על מה שצריך, אמור/י זאת ואפשר להשתמש בידע הכללי שלך על הספרים האלה, בלי להמציא ציטוטים.
+</ספרייה>`;
+}
+
+function passageBlocks(m) {
+  if (!m.passages?.length) return [];
+  const body = m.passages
+    .map((p) => `<קטע מקור="${find("sources", p.sid)?.title || "מקור"}">\n${p.text}\n</קטע>`)
+    .join("\n\n");
+  return [{ type: "text", text: `קטעים מהמקורות שקשורים להודעה הבאה:\n\n${body}` }];
+}
+
 // History is append-only and replayed as text: the system prompt is frozen per
 // conversation and sources are attached to the first user turn, so the
 // cached prefix stays stable from turn to turn.
 async function buildMessages(conv) {
   const messages = [];
-  let docsAttached = false;
+  const library = conv.mode === "library";
+  const later = new Set(conv.messages.flatMap((m) => m.addedSourceIds || []));
+  let first = true;
   for (const m of conv.messages) {
     if (m.role === "user") {
       const content = [];
-      if (!docsAttached) {
-        content.push(...(await documentBlocks(conv.sourceIds)));
-        docsAttached = true;
+      if (library) {
+        if (first) content.push({ type: "text", text: libraryCatalog(conv) });
+        content.push(...passageBlocks(m));
+      } else {
+        if (first) content.push(...(await documentBlocks(conv.sourceIds.filter((s) => !later.has(s)))));
+        if (m.addedSourceIds?.length) content.push(...(await documentBlocks(m.addedSourceIds)));
       }
-      if (m.addedSourceIds?.length) content.push(...(await documentBlocks(m.addedSourceIds)));
+      first = false;
       content.push({ type: "text", text: m.content });
       messages.push({ role: "user", content });
     } else {
@@ -783,6 +907,8 @@ const routes = [
     } else {
       db.sources = db.sources.filter((s) => s.id !== sid);
       await delFile(sid);
+      await delFile(sid + ":text");
+      forget(sid);
     }
     db.templates.forEach((t) => (t.sourceIds = t.sourceIds.filter((s) => s !== sid)));
     db.folders.forEach((f) => f.sourceIds && (f.sourceIds = f.sourceIds.filter((s) => s !== sid)));
@@ -1130,7 +1256,7 @@ export async function api(path, opts = {}) {
 }
 
 // Send a message (or run the opening turn of a structured journal), streaming text to onDelta.
-export async function sendMessage(cid, { text = "", addSourceIds = [] }, onDelta) {
+export async function sendMessage(cid, { text = "", addSourceIds = [] }, onDelta, onStatus) {
   const conv = find("conversations", cid);
   if (!conv) throw new Error("השיחה לא נמצאה");
   text = text.trim();
@@ -1149,6 +1275,10 @@ export async function sendMessage(cid, { text = "", addSourceIds = [] }, onDelta
   let reply = "";
   let error = null;
   try {
+    // Once the chat has gone over to passages, sources added later are searched too.
+    if (addSources.length && conv.mode === "full" && !(await fitsWhole(conv.sourceIds, onStatus))) conv.mode = "library";
+    await prepareSources(conv, onStatus);
+    onStatus?.(null);
     const stream = client().beta.messages.stream({
       model: MODEL,
       max_tokens: 64000,
@@ -1272,6 +1402,7 @@ export async function applyPack(data) {
   await putAll(Object.keys(data.files || {}));
   db = { ...emptyDb(), ...data.db };
   db.memory = { ...emptyMemory(), ...db.memory };
+  fixTitles();
   await save();
   return { kind: "backup" };
 }

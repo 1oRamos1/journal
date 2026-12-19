@@ -1157,9 +1157,11 @@ async function renderChat(id) {
           <button class="btn btn-sm" id="btnMore" title="אפשרויות">⋯</button>
         </div>
       </div>
-      <div class="chat-sources">${conv.day ? `<a class="source-chip" href="#/day/${conv.day}">📅 ${esc(dayTitle(conv.day))} · ליומן</a>` : ""}${template ? `<span class="source-chip">${esc(template.icon)} ${esc(template.name)}</span>` : ""}${conv.sourceIds
-        .map((s) => `<span class="source-chip">📄 ${esc(sourceName(s))}</span>`)
-        .join("")}</div>
+      <div class="chat-sources">${conv.day ? `<a class="source-chip" href="#/day/${conv.day}">📅 ${esc(dayTitle(conv.day))} · ליומן</a>` : ""}${template ? `<span class="source-chip">${esc(template.icon)} ${esc(template.name)}</span>` : ""}${
+        conv.sourceIds.length > 2
+          ? `<button class="source-chip" id="chipSources">📚 ${conv.sourceIds.length} מקורות${conv.mode === "library" ? " · קטעים רלוונטיים" : ""}</button>`
+          : conv.sourceIds.map((s) => `<span class="source-chip">📄 ${esc(sourceName(s))}</span>`).join("")
+      }</div>
       <div class="messages" id="messages"><div class="messages-inner" id="msgInner"></div></div>
       <div class="composer-wrap">
         <div class="composer">
@@ -1198,6 +1200,7 @@ async function renderChat(id) {
   $("#btnSummary").addEventListener("click", () => runSummary());
   $("#btnBooks").addEventListener("click", () => runConversationBooks());
   $("#btnSources").addEventListener("click", () => openConversationSources());
+  $("#chipSources")?.addEventListener("click", () => openConversationSources());
   $("#btnMore").addEventListener("click", () => openConversationMenu());
 
   if (state.autostart === conv.id || (conv.messages.length && conv.messages.at(-1).role === "user" && conv.messages.at(-1).hidden)) {
@@ -1291,10 +1294,21 @@ async function sendMessage({ opening = false, addSourceIds = [] } = {}) {
   try {
     const bubble = $(".bubble", holder);
     await streamReply(conv.id, { text, addSourceIds }, (delta) => {
+      $(".typing-status", holder)?.remove();
       reply += delta;
       bubble.innerHTML = md(reply);
       const box = $("#messages");
       if (box && box.scrollHeight - box.scrollTop - box.clientHeight < 160) scrollDown();
+    }, (status) => {
+      if (reply) return;
+      let line = $(".typing-status", holder);
+      if (!status) return line?.remove();
+      if (!line) {
+        line = document.createElement("div");
+        line.className = "typing-status";
+        bubble.appendChild(line);
+      }
+      line.textContent = status;
     });
   } catch (err) {
     failed = err.message;
