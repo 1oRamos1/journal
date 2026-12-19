@@ -333,10 +333,7 @@ async function renderDay(day) {
         <div class="day-head"><h1>${esc(dayTitle(day))}</h1><div class="card-meta">${esc(dayFull(day))}</div></div>
         <button class="icon-btn" id="dayNext" aria-label="היום הבא" ${day >= localDay() ? "disabled" : ""}>←</button>
       </div>
-      <div class="day-folder"><label for="dayFolder">📁 תיקייה</label>
-        <select class="select" id="dayFolder"><option value="">ללא (יומן כללי)</option>${state.folders
-          .map((f) => `<option value="${f.id}" ${f.id === data.folderId ? "selected" : ""}>${esc(f.icon)} ${esc(f.name)}${f.sourceIds?.length ? ` · ${f.sourceIds.length} מקורות` : ""}</option>`)
-          .join("")}<option value="__new">＋ תיקייה חדשה…</option></select></div>
+      <div class="day-folder"><button class="btn btn-sm day-folder-btn" id="dayFolder" type="button"></button></div>
       <textarea class="textarea day-entry" id="dayEntry" placeholder="מה היה היום? מה הרגשת? מה נשאר איתך?&#10;&#10;אפשר לכתוב חופשי, כמה שרוצים.">${esc(data.entry)}</textarea>
       <div class="day-foot">
         <span class="hint" id="daySaved">${data.entry ? "נשמר" : ""}</span>
@@ -368,21 +365,46 @@ async function renderDay(day) {
     timer = setTimeout(flush, 800);
   });
   box.addEventListener("blur", flush);
-  const folderSel = $("#dayFolder");
+  // A button with the app's own picker: a native select here could pop open on iPhone
+  // when the keyboard closes under a tap on the button below it.
   let folderNow = data.folderId || "";
+  const folderBtn = $("#dayFolder");
+  const showFolder = () => {
+    const f = state.folders.find((x) => x.id === folderNow);
+    folderBtn.innerHTML = f
+      ? `${esc(f.icon)} ${esc(f.name)}${f.sourceIds?.length ? ` · ${f.sourceIds.length} מקורות` : ""} <span class="caret-down">▾</span>`
+      : `📁 שיוך לתיקייה <span class="caret-down">▾</span>`;
+  };
   const setFolder = async (folderId) => {
-    folderNow = folderId;
+    folderNow = folderId || "";
     await api(`/api/days/${day}`, { method: "PUT", body: { folderId: folderId || null } });
     await loadState();
+    showFolder();
   };
-  folderSel.addEventListener("change", () => {
-    if (folderSel.value !== "__new") return setFolder(folderSel.value);
-    folderSel.value = folderNow;
-    openFolderEditor(null, async (f) => {
-      folderSel.querySelector('option[value="__new"]').insertAdjacentHTML("beforebegin", `<option value="${f.id}">${esc(f.icon)} ${esc(f.name)}</option>`);
-      folderSel.value = f.id;
-      await setFolder(f.id);
-    });
+  showFolder();
+  folderBtn.addEventListener("click", () => {
+    box.blur();
+    openModal(`
+      <h2>📁 תיקייה ליום הזה</h2>
+      <span class="hint">המקורות של התיקייה ייכנסו לשיחה על היום, והדף יופיע בתוך התיקייה.</span>
+      <div class="folder-pick">
+        <button class="folder-opt ${!folderNow ? "on" : ""}" data-pick="">📔 ללא (יומן כללי)</button>
+        ${state.folders
+          .map(
+            (f) => `<button class="folder-opt ${f.id === folderNow ? "on" : ""}" data-pick="${f.id}">${esc(f.icon)} ${esc(f.name)}<span class="meta">${
+              f.sourceIds?.length ? `${f.sourceIds.length} מקורות` : "בלי מקורות"
+            }</span></button>`
+          )
+          .join("")}
+        <button class="folder-opt new" data-pick="__new">＋ תיקייה חדשה</button>
+      </div>`);
+    $$(".folder-pick [data-pick]").forEach((b) =>
+      b.addEventListener("click", async () => {
+        if (b.dataset.pick === "__new") return openFolderEditor(null, (f) => setFolder(f.id));
+        closeModal();
+        await setFolder(b.dataset.pick);
+      })
+    );
   });
   $("#dayPrev").addEventListener("click", () => (location.hash = "#/day/" + shiftDay(day, -1)));
   $("#dayNext").addEventListener("click", () => (location.hash = "#/day/" + shiftDay(day, 1)));

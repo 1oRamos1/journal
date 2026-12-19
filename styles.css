@@ -388,3 +388,11 @@ a.source-chip { text-decoration: none; color: inherit; }
 .reminder-card.done { opacity: .7; background: var(--paper); }
 .reminder-card .md h2 { font-size: 16px; margin: 12px 0 4px; }
 .reminder-card .card-meta a { color: var(--brown); }
+
+.day-folder-btn { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.caret-down { opacity: .6; font-size: 12px; }
+.folder-pick { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.folder-opt { display: flex; align-items: center; gap: 8px; width: 100%; text-align: start; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--paper); font: inherit; color: var(--ink, inherit); cursor: pointer; }
+.folder-opt .meta { margin-inline-start: auto; font-size: 13px; color: var(--brown); }
+.folder-opt.on { border-color: var(--brown); background: #f3e6d4; font-weight: 600; }
+.folder-opt.new { border-style: dashed; color: var(--brown); }
