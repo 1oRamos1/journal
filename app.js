@@ -1,4 +1,5 @@
 import { readZip, isZip } from "./zip.js";
+import { openPdfViewer } from "./pdfview.js";
 import { api, sendMessage as streamReply, getApiKey, setApiKey, exportBackup, exportSources, readPack, applyPack, storageStatus } from "./backend.js";
 
 // ---------- tiny helpers ----------
@@ -424,7 +425,11 @@ async function addManySources(files, button, unreadable = []) {
 async function viewSource(id) {
   const s = state.sources.find((x) => x.id === id);
   const { text, url } = await api(`/api/sources/${id}/content`);
-  if (url) return Object.assign(document.createElement("a"), { href: url, target: "_blank" }).click();
+  if (url) {
+    const data = await (await fetch(url)).arrayBuffer();
+    URL.revokeObjectURL(url);
+    return openPdfViewer(s.title, data);
+  }
   openModal(`<h2>${esc(s.title)}</h2><div class="source-preview">${esc(text)}</div>
     <div class="modal-actions"><button class="btn" data-action="close-modal">סגירה</button></div>`, true);
 }
