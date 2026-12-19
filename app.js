@@ -1,5 +1,6 @@
 import { readZip, isZip } from "./zip.js";
 import { openPdfViewer } from "./pdfview.js";
+import { METHODS } from "./methods.js";
 import { api, updateMemory, sendMessage as streamReply, getApiKey, setApiKey, exportBackup, exportSources, readPack, applyPack, storageStatus } from "./backend.js";
 
 // ---------- tiny helpers ----------
@@ -46,7 +47,8 @@ function md(text = "") {
     esc(s)
       .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
       .replace(/(^|[^*])\*(?!\s)(.+?)\*(?!\*)/g, "$1<em>$2</em>")
-      .replace(/`([^`]+)`/g, "<code>$1</code>");
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
   const out = [];
   let list = null;
   let para = [];
@@ -121,7 +123,16 @@ function renderSidebar() {
       c.pinned ? "📌 " : ""
     }<span class="t">${esc(c.title)}</span><span class="date">${fmtDate(c.updatedAt)}</span></button>`;
 
-  const groups = state.folders.map((f) => ({ ...f, items: convs.filter((c) => c.folderId === f.id) }));
+  const dayItem = (c) =>
+    `<button class="conv-item ${route === "#/day/" + c.day ? "active" : ""}" data-go="#/day/${c.day}">📅 <span class="t">${esc(dayTitle(c.day))}</span><span class="date">${esc(
+      new Date(c.day + "T12:00:00").toLocaleDateString("he-IL", { day: "numeric", month: "numeric" })
+    )}</span></button>`;
+  const folderDays = (fid) =>
+    state.conversations
+      .filter((c) => c.day && c.folderId === fid && (c.entryLength || c.messageCount))
+      .filter((c) => !q || (c.entryPreview || "").toLowerCase().includes(q))
+      .sort((a, b) => b.day.localeCompare(a.day));
+  const groups = state.folders.map((f) => ({ ...f, days: folderDays(f.id), items: convs.filter((c) => c.folderId === f.id) }));
   const loose = convs.filter((c) => !c.folderId || !state.folders.some((f) => f.id === c.folderId));
 
   let html = groups
@@ -135,9 +146,9 @@ function renderSidebar() {
           <button class="icon-btn small" data-folder-books="${f.id}" title="המלצות ספרים לתיקייה">📖</button>
           <button class="icon-btn small" data-folder-edit="${f.id}" title="עריכה">✎</button>
         </span>
-        <span class="count">${f.items.length}</span>
+        <span class="count">${f.items.length + f.days.length}</span>
       </div>
-      <div class="conv-list">${f.items.map(convItem).join("") || '<div class="empty-note">אין שיחות עדיין</div>'}</div>
+      <div class="conv-list">${[...f.days.map(dayItem), ...f.items.map(convItem)].join("") || '<div class="empty-note">אין שיחות עדיין</div>'}</div>
     </div>`
     )
     .join("");
@@ -234,7 +245,7 @@ function renderHome() {
       </div>
       <div class="steps">
         <div class="card"><div class="n">1</div><b>מוסיפים מקורות</b><div class="card-meta">ספרים, מאמרים, סיכומים או הערות - PDF, קובץ טקסט או הדבקה.</div></div>
-        <div class="card"><div class="n">2</div><b>בונים יומן</b><div class="card-meta">יומן יומי או מעקב משימות עם השאלות שלך, מבוסס על המקורות שבחרת.</div></div>
+        <div class="card"><div class="n">2</div><b>כותבים</b><div class="card-meta">יומן יומי חופשי, או יומן לפי שיטה (CBT, ACT, עבודת צל ועוד), בתיקיות לפי נושא עם מקורות משלהן.</div></div>
         <div class="card"><div class="n">3</div><b>משוחחים ומסכמים</b><div class="card-meta">שיחה עם מלווה חם, סיכום תובנות בלחיצה, והמלצות לספרים להמשך.</div></div>
       </div>
     </div>`;
@@ -258,8 +269,10 @@ const dayFull = (day) =>
 
 function renderDays() {
   setTopTitle("יומן יומי");
+  const filter = state.dayFilter || "";
   const days = state.conversations
     .filter((c) => c.day && (c.entryLength || c.messageCount))
+    .filter((c) => !filter || (filter === "none" ? !c.folderId : c.folderId === filter))
     .sort((a, b) => b.day.localeCompare(a.day));
   const todayDone = days.some((c) => c.day === localDay());
   view.innerHTML = `
@@ -270,14 +283,25 @@ function renderDays() {
         }</p></div>
         <button class="btn btn-primary" data-go="#/day/${localDay()}">✍️ ${todayDone ? "להמשיך את היום" : "לכתוב על היום"}</button>
       </div>
-      <div class="field day-jump"><label>יום אחר</label><input class="input" type="date" id="dayPick" max="${localDay()}" value="${localDay()}"></div>
+      <div class="row day-tools">
+        <div class="field day-jump"><label>יום אחר</label><input class="input" type="date" id="dayPick" max="${localDay()}" value="${localDay()}"></div>
+        ${
+          state.folders.length
+            ? `<div class="field day-jump"><label>הצגה</label><select class="select" id="dayFilter"><option value="">כל הימים</option><option value="none" ${state.dayFilter === "none" ? "selected" : ""}>ללא תיקייה</option>${state.folders
+                .map((f) => `<option value="${f.id}" ${state.dayFilter === f.id ? "selected" : ""}>${esc(f.icon)} ${esc(f.name)}</option>`)
+                .join("")}</select></div>`
+            : ""
+        }
+      </div>
       ${
         days.length
           ? `<div class="day-list">${days
               .map(
                 (c) => `
             <button class="card day-card" data-go="#/day/${c.day}">
-              <div class="card-title">${esc(dayTitle(c.day))}<span class="card-meta">${c.day === localDay() || c.day === shiftDay(localDay(), -1) ? " · " + esc(dayFull(c.day)) : ""}</span></div>
+              <div class="card-title">${esc(dayTitle(c.day))}${
+                state.folders.find((f) => f.id === c.folderId) ? ` <span class="pill">${esc(state.folders.find((f) => f.id === c.folderId).icon)} ${esc(state.folders.find((f) => f.id === c.folderId).name)}</span>` : ""
+              }<span class="card-meta">${c.day === localDay() || c.day === shiftDay(localDay(), -1) ? " · " + esc(dayFull(c.day)) : ""}</span></div>
               <div class="card-meta">${esc(c.entryPreview || "(לא נכתב, רק שיחה)")}${(c.entryLength || 0) > 160 ? "…" : ""}</div>
               ${c.messageCount ? `<div class="card-meta">💬 ${c.messageCount} הודעות בשיחה</div>` : ""}
             </button>`
@@ -287,6 +311,10 @@ function renderDays() {
       }
     </div>`;
   $("#dayPick").addEventListener("change", (e) => e.target.value && (location.hash = "#/day/" + e.target.value));
+  $("#dayFilter")?.addEventListener("change", (e) => {
+    state.dayFilter = e.target.value;
+    renderDays();
+  });
 }
 
 async function renderDay(day) {
@@ -303,6 +331,10 @@ async function renderDay(day) {
         <div class="day-head"><h1>${esc(dayTitle(day))}</h1><div class="card-meta">${esc(dayFull(day))}</div></div>
         <button class="icon-btn" id="dayNext" aria-label="היום הבא" ${day >= localDay() ? "disabled" : ""}>←</button>
       </div>
+      <div class="day-folder"><label for="dayFolder">📁 תיקייה</label>
+        <select class="select" id="dayFolder"><option value="">ללא (יומן כללי)</option>${state.folders
+          .map((f) => `<option value="${f.id}" ${f.id === data.folderId ? "selected" : ""}>${esc(f.icon)} ${esc(f.name)}${f.sourceIds?.length ? ` · ${f.sourceIds.length} מקורות` : ""}</option>`)
+          .join("")}<option value="__new">＋ תיקייה חדשה…</option></select></div>
       <textarea class="textarea day-entry" id="dayEntry" placeholder="מה היה היום? מה הרגשת? מה נשאר איתך?&#10;&#10;אפשר לכתוב חופשי, כמה שרוצים.">${esc(data.entry)}</textarea>
       <div class="day-foot">
         <span class="hint" id="daySaved">${data.entry ? "נשמר" : ""}</span>
@@ -334,6 +366,22 @@ async function renderDay(day) {
     timer = setTimeout(flush, 800);
   });
   box.addEventListener("blur", flush);
+  const folderSel = $("#dayFolder");
+  let folderNow = data.folderId || "";
+  const setFolder = async (folderId) => {
+    folderNow = folderId;
+    await api(`/api/days/${day}`, { method: "PUT", body: { folderId: folderId || null } });
+    await loadState();
+  };
+  folderSel.addEventListener("change", () => {
+    if (folderSel.value !== "__new") return setFolder(folderSel.value);
+    folderSel.value = folderNow;
+    openFolderEditor(null, async (f) => {
+      folderSel.querySelector('option[value="__new"]').insertAdjacentHTML("beforebegin", `<option value="${f.id}">${esc(f.icon)} ${esc(f.name)}</option>`);
+      folderSel.value = f.id;
+      await setFolder(f.id);
+    });
+  });
   $("#dayPrev").addEventListener("click", () => (location.hash = "#/day/" + shiftDay(day, -1)));
   $("#dayNext").addEventListener("click", () => (location.hash = "#/day/" + shiftDay(day, 1)));
   $("#dayTalk").addEventListener("click", async () => {
@@ -673,21 +721,27 @@ async function viewSource(id) {
 // ---------- templates (structured journals) ----------
 function renderTemplates() {
   setTopTitle("יומנים מובנים");
+  const mine = state.templates;
   view.innerHTML = `
     <div class="page">
       <div class="page-head">
-        <div><h1>🗒️ יומנים מובנים</h1><p class="lead">בונים יומן יומי או מעקב משימות: שאלות משלך, מקורות שבחרת, והמלווה מוביל/ה אותך שאלה אחרי שאלה.</p></div>
-        <button class="btn btn-primary" data-action="new-template">＋ יומן חדש</button>
+        <div><h1>🗒️ יומנים מובנים</h1><p class="lead">יומנים לפי שיטות מוכרות. המלווה מכיר/ה את השיטה, מוביל/ה אותך שלב אחרי שלב ומתאים/ה את השאלות למה שאת/ה כותב/ת.</p></div>
+        <div class="head-actions">
+          <button class="btn btn-primary" id="tAi">✨ יומן בהתאמה אישית</button>
+          <button class="btn" data-action="new-template">＋ בנייה ידנית</button>
+        </div>
       </div>
       ${
-        state.templates.length
-          ? `<div class="grid">${state.templates
+        mine.length
+          ? `<h2 class="section-title">היומנים שלי</h2><div class="grid">${mine
               .map(
                 (t) => `
             <div class="card">
               <div class="card-title">${esc(t.icon)} ${esc(t.name)}</div>
-              <div class="card-meta"><span class="pill">${t.kind === "tasks" ? "מעקב משימות" : "יומן"}</span> · ${t.questions.length} שאלות · ${t.sourceIds.length} מקורות</div>
-              <div class="card-meta" style="margin-top:6px">${t.questions.slice(0, 2).map(esc).join(" · ")}${t.questions.length > 2 ? " …" : ""}</div>
+              <div class="card-meta"><span class="pill">${t.kind === "tasks" ? "מעקב משימות" : t.method ? "לפי שיטה" : "יומן"}</span> · ${t.questions.length} שאלות · ${t.sourceIds.length} מקורות${
+                  state.folders.find((f) => f.id === t.folderId) ? ` · 📁 ${esc(state.folders.find((f) => f.id === t.folderId).name)}` : ""
+                }</div>
+              <div class="card-meta" style="margin-top:6px">${esc(t.about || t.questions.slice(0, 2).join(" · "))}</div>
               <div class="card-actions">
                 <button class="btn btn-sm btn-primary" data-start-template="${t.id}">▶ התחלה</button>
                 <button class="btn btn-sm" data-edit-template="${t.id}">עריכה</button>
@@ -696,39 +750,69 @@ function renderTemplates() {
             </div>`
               )
               .join("")}</div>`
-          : `<div class="card empty-chat"><div class="big">🗒️</div><p>עוד לא נבנה יומן. נסו להתחיל מתבנית מוכנה:</p>
-             <div class="welcome-actions" style="margin:12px 0 0">
-               <button class="btn" data-preset="daily">🌅 יומן בוקר</button>
-               <button class="btn" data-preset="evening">🌙 יומן ערב</button>
-               <button class="btn" data-preset="tasks">✅ מעקב משימות</button>
-             </div></div>`
+          : ""
       }
+      <h2 class="section-title">ספריית שיטות</h2>
+      <div class="grid">${METHODS.map(
+        (m) => `
+        <div class="card">
+          <div class="card-title">${esc(m.icon)} ${esc(m.name)}</div>
+          <div class="card-meta">${esc(m.about)}</div>
+          <div class="card-actions">
+            <button class="btn btn-sm btn-primary" data-start-method="${m.key}">▶ התחלה</button>
+            <button class="btn btn-sm" data-preset="${m.key}">התאמה ושמירה</button>
+          </div>
+        </div>`
+      ).join("")}</div>
     </div>`;
+  $("#tAi").addEventListener("click", openTemplateBuilder);
 }
 
-const PRESETS = {
-  daily: {
-    name: "יומן בוקר",
-    kind: "journal",
-    icon: "🌅",
-    questions: ["איך אני מרגיש/ה הבוקר, בגוף ובנפש?", "על מה אני מודה היום?", "מה הדבר האחד שהכי חשוב לי שיקרה היום?", "איזו כוונה אני רוצה לקחת איתי ליום?"],
-  },
-  evening: {
-    name: "יומן ערב",
-    kind: "journal",
-    icon: "🌙",
-    questions: ["מה היה הרגע הטוב ביותר היום?", "מה היה קשה, ואיך התמודדתי?", "מה למדתי על עצמי היום?", "מה אני רוצה לשחרר לפני השינה?"],
-  },
-  tasks: {
-    name: "מעקב משימות שבועי",
-    kind: "tasks",
-    icon: "✅",
-    questions: ["אילו משימות השלמתי מאז הפעם הקודמת?", "מה תקוע, ומה עוצר אותי?", "מה שלוש המשימות החשובות להמשך?", "איזה צעד קטן אני יכול/ה לעשות כבר היום?"],
-  },
-};
+// Starting a method from the library saves it as one of "my journals" the first time.
+async function startMethod(key) {
+  const m = METHODS.find((x) => x.key === key);
+  let t = state.templates.find((x) => x.methodKey === key);
+  try {
+    if (!t) {
+      t = await api("/api/templates", {
+        method: "POST",
+        body: { name: m.name, icon: m.icon, kind: m.kind, questions: m.questions, method: m.method, methodKey: m.key, about: m.about, sourceIds: [] },
+      });
+      await loadState();
+    }
+    await startTemplate(t.id);
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function openTemplateBuilder() {
+  openModal(`
+    <h2>✨ יומן בהתאמה אישית</h2>
+    <div class="field"><label>איזה יומן היית רוצה?</label>
+      <textarea class="textarea" id="tWant" rows="5" placeholder="למשל: יומן לפני שינה שעוזר לי להפסיק לחשוב על העבודה. או: יומן להתמודדות עם פרידה, לפי ACT. או: מעקב הרגלים שבועי לספורט ותזונה."></textarea>
+      <span class="hint">המלווה יבנה/תבנה יומן לפי שיטה מתאימה: שם, שאלות ומדריך. אחר כך אפשר לערוך הכל לפני השמירה.</span></div>
+    <div class="modal-actions"><button class="btn btn-primary" id="tBuild">✨ בנייה</button><button class="btn" data-action="close-modal">ביטול</button></div>`);
+  $("#tWant").focus();
+  $("#tBuild").addEventListener("click", async (e) => {
+    const description = $("#tWant").value.trim();
+    if (!description) return toast("כתבו בכמה מילים איזה יומן אתם רוצים", true);
+    if (!getApiKey()) return openSettings();
+    e.target.disabled = true;
+    e.target.innerHTML = '<span class="spinner"></span> בונה את היומן…';
+    try {
+      const t = await api("/api/templates/generate", { method: "POST", body: { description } });
+      openTemplateEditor(null, { ...t, sourceIds: [], folderId: null, instructions: "" });
+    } catch (err) {
+      toast(err.message, true);
+      e.target.disabled = false;
+      e.target.textContent = "✨ בנייה";
+    }
+  });
+}
 
 function openTemplateEditor(t = null, preset = null) {
-  const data = t || { name: "", kind: "journal", icon: "📔", questions: ["", "", ""], sourceIds: [], instructions: "", folderId: null, ...(preset || {}) };
+  const data = t || { name: "", kind: "journal", icon: "📔", questions: ["", "", ""], sourceIds: [], instructions: "", folderId: null, method: "", about: "", ...(preset || {}) };
   let kind = data.kind;
   const sourcesList = activeSources();
   openModal(
@@ -753,6 +837,9 @@ function openTemplateEditor(t = null, preset = null) {
           : `<span class="hint">אין עדיין מקורות - אפשר להוסיף בעמוד "מקורות".</span>`
       }</div>
     <div class="field"><label>תיקייה לשיחות של היומן</label>${folderSelect("tFolder", data.folderId)}</div>
+    <details class="field method-box" ${data.method ? "" : ""}><summary>📘 מדריך השיטה למלווה ${data.method ? "" : "(לא חובה)"}</summary>
+      <span class="hint">איך המלווה מוביל/ה את היומן: עקרונות השיטה, איך להעמיק ואיך לסכם. השאלות למעלה הן העוגנים.</span>
+      <textarea class="textarea" id="tMethod" rows="10" placeholder="למשל: היומן מבוסס על... בכל שלב...">${esc(data.method || "")}</textarea></details>
     <div class="field"><label>הנחיות נוספות למלווה (לא חובה)</label>
       <textarea class="textarea" id="tInstr" rows="3" placeholder="למשל: התמקד/י בכלים מעולם ה-CBT, ותזכיר/י לי לנשום.">${esc(data.instructions)}</textarea></div>
     <div class="modal-actions"><button class="btn btn-primary" id="tSave">שמירה</button><button class="btn" data-action="close-modal">ביטול</button></div>`,
@@ -800,6 +887,9 @@ function openTemplateEditor(t = null, preset = null) {
       sourceIds: $$(".checklist input:checked").map((i) => i.value),
       folderId: $("#tFolder").value || null,
       instructions: $("#tInstr").value,
+      method: $("#tMethod").value,
+      methodKey: data.methodKey || null,
+      about: data.about || "",
     };
     try {
       await api(t ? `/api/templates/${t.id}` : "/api/templates", { method: t ? "PUT" : "POST", body });
@@ -820,13 +910,21 @@ function folderSelect(idAttr, selected) {
 }
 
 // ---------- folders ----------
-function openFolderEditor(folder = null) {
+function openFolderEditor(folder = null, onSaved = null) {
   openModal(`
     <h2>${folder ? "עריכת תיקייה" : "תיקייה חדשה"}</h2>
     <div class="row">
       <div class="field" style="flex:3"><label>שם</label><input class="input" id="fName" value="${esc(folder?.name || "")}" placeholder="למשל: יומני בוקר, סיכומי ספרים, זוגיות"></div>
       <div class="field" style="flex:1;min-width:80px"><label>אייקון</label><input class="input" id="fIcon" value="${esc(folder?.icon || "📁")}" maxlength="4"></div>
     </div>
+    <div class="field"><label>מקורות של התיקייה</label><span class="hint">ייבחרו אוטומטית בכל שיחה, יומן מובנה או דף יומן שמשויכים לתיקייה.</span>
+      ${
+        activeSources().length
+          ? `<div class="checklist" id="fSources">${activeSources()
+              .map((src) => `<label class="check"><input type="checkbox" value="${src.id}" ${(folder?.sourceIds || []).includes(src.id) ? "checked" : ""}> ${esc(src.title)}</label>`)
+              .join("")}</div>`
+          : `<span class="hint">אין עדיין מקורות. אפשר להוסיף בעמוד "מקורות" ולחזור לכאן.</span>`
+      }</div>
     <div class="modal-actions">
       <button class="btn btn-primary" id="fSave">שמירה</button>
       <button class="btn" data-action="close-modal">ביטול</button>
@@ -835,10 +933,11 @@ function openFolderEditor(folder = null) {
   $("#fName").focus();
   $("#fSave").addEventListener("click", async () => {
     try {
-      const body = { name: $("#fName").value, icon: $("#fIcon").value };
-      await api(folder ? `/api/folders/${folder.id}` : "/api/folders", { method: folder ? "PATCH" : "POST", body });
+      const body = { name: $("#fName").value, icon: $("#fIcon").value, sourceIds: $$("#fSources input:checked").map((i) => i.value) };
+      const saved = await api(folder ? `/api/folders/${folder.id}` : "/api/folders", { method: folder ? "PATCH" : "POST", body });
       closeModal();
       await loadState();
+      onSaved?.(saved);
     } catch (err) {
       toast(err.message, true);
     }
@@ -885,6 +984,12 @@ function openNewConversation(preselectSourceId = null) {
     }
     <div class="modal-actions"><button class="btn btn-primary" id="cCreate">פתיחת שיחה</button><button class="btn" data-action="close-modal">ביטול</button></div>`
   );
+  const syncFolderSources = () => {
+    const fs = state.folders.find((f) => f.id === $("#cFolder").value)?.sourceIds || [];
+    $$(".checklist input").forEach((i) => fs.includes(i.value) && (i.checked = true));
+  };
+  $("#cFolder").addEventListener("change", syncFolderSources);
+  syncFolderSources();
   $("#cCreate").addEventListener("click", async () => {
     try {
       const conv = await api("/api/conversations", {
@@ -1432,6 +1537,64 @@ function openSettings() {
 }
 
 // ---------- books page ----------
+// "folder:<id>" for a whole folder, "conv:<id>" for one conversation or journal day.
+function booksScopeOptions(selectedFolder) {
+  const label = (c) => (c.day ? `📅 יומן · ${dayTitle(c.day)}` : c.title);
+  const has = (c) => c.messageCount || c.entryLength;
+  const convOptions = (list) =>
+    list
+      .filter(has)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .map((c) => `<option value="conv:${c.id}">${esc(label(c))}</option>`)
+      .join("");
+  const folders = state.folders
+    .map((f) => `<option value="folder:${f.id}" ${f.id === selectedFolder ? "selected" : ""}>📁 כל התיקייה: ${esc(f.icon)} ${esc(f.name)}</option>`)
+    .join("");
+  const perFolder = state.folders
+    .map((f) => {
+      const opts = convOptions(state.conversations.filter((c) => c.folderId === f.id));
+      return opts ? `<optgroup label="${esc(f.icon)} ${esc(f.name)}: שיחה מסוימת">${opts}</optgroup>` : "";
+    })
+    .join("");
+  const loose = convOptions(state.conversations.filter((c) => !c.folderId || !state.folders.some((f) => f.id === c.folderId)));
+  return `${folders ? `<optgroup label="תיקייה שלמה">${folders}</optgroup>` : ""}${perFolder}${loose ? `<optgroup label="ללא תיקייה: שיחה מסוימת">${loose}</optgroup>` : ""}`;
+}
+
+function scopeBody(value) {
+  const [kind, id] = (value || "").split(":");
+  return kind === "folder" ? { folderId: id } : kind === "conv" ? { conversationId: id } : {};
+}
+
+// Next to each recommended PDF: add it to the sources in one tap.
+function addPdfButtons(root) {
+  $$("a[href]", root).forEach((a) => {
+    if (!/pdf/i.test(a.textContent + a.href) || a.nextElementSibling?.classList.contains("pdf-add")) return;
+    const b = document.createElement("button");
+    b.className = "btn btn-sm pdf-add";
+    b.textContent = "＋ למקורות";
+    b.addEventListener("click", async () => {
+      b.disabled = true;
+      b.innerHTML = '<span class="spinner"></span>';
+      const li = a.closest("li, p");
+      const heading = li?.closest(".md") ? [...li.closest(".md").querySelectorAll("h3")].filter((h) => h.compareDocumentPosition(li) & Node.DOCUMENT_POSITION_FOLLOWING).at(-1) : null;
+      const fd = new FormData();
+      fd.append("url", a.href);
+      fd.append("title", heading?.textContent.trim() || "");
+      try {
+        await api("/api/sources", { method: "POST", body: fd });
+        await loadState();
+        b.textContent = "✓ נוסף";
+        toast("הספר נוסף למקורות");
+      } catch (err) {
+        toast(err.message, true);
+        b.disabled = false;
+        b.textContent = "＋ למקורות";
+      }
+    });
+    a.after(" ", b);
+  });
+}
+
 function renderBooks() {
   const scopeFolder = state.booksScope || null;
   state.booksScope = null;
@@ -1443,9 +1606,7 @@ function renderBooks() {
       <div class="card">
         <div class="row">
           <div class="field"><label>על בסיס</label>
-            <select class="select" id="bScope"><option value="">כל השיחות</option>${state.folders
-              .map((f) => `<option value="${f.id}" ${f.id === scopeFolder ? "selected" : ""}>תיקייה: ${esc(f.icon)} ${esc(f.name)}</option>`)
-              .join("")}</select></div>
+            <select class="select" id="bScope"><option value="">כל השיחות והיומן</option>${booksScopeOptions(scopeFolder)}</select></div>
           <div class="field"><label>בקשה נוספת (לא חובה)</label><input class="input" id="bExtra" placeholder="למשל: רק ספרים קלים לקריאה, או ספרות יפה"></div>
         </div>
         <button class="btn btn-primary" id="bGo">📖 קבלת המלצות</button>
@@ -1454,15 +1615,17 @@ function renderBooks() {
         state.booksResult ? `<div class="panel"><div class="md">${md(state.booksResult.text)}</div></div>` : ""
       }</div>
     </div>`;
+  addPdfButtons($("#bResult"));
   $("#bGo").addEventListener("click", async (e) => {
     e.target.disabled = true;
-    $("#bResult").innerHTML = `<div class="panel"><div class="loading-line"><span class="spinner"></span> קורא/ת את השיחות ובוחר/ת ספרים…</div></div>`;
+    $("#bResult").innerHTML = `<div class="panel"><div class="loading-line"><span class="spinner"></span> קורא/ת את השיחות, בוחר/ת ספרים ומחפש/ת עותקי PDF חינמיים…</div></div>`;
     try {
       state.booksResult = await api("/api/recommendations", {
         method: "POST",
-        body: { folderId: $("#bScope").value || null, extra: $("#bExtra").value },
+        body: { ...scopeBody($("#bScope").value), extra: $("#bExtra").value },
       });
       $("#bResult").innerHTML = `<div class="panel"><div class="md">${md(state.booksResult.text)}</div></div>`;
+      addPdfButtons($("#bResult"));
     } catch (err) {
       $("#bResult").innerHTML = "";
       toast(err.message, true);
@@ -1494,7 +1657,7 @@ document.addEventListener("keydown", (e) => {
 
 // ---------- global click delegation ----------
 document.addEventListener("click", async (e) => {
-  const t = e.target.closest("[data-action],[data-view],[data-go],[data-open],[data-toggle],[data-start-template],[data-edit-template],[data-del-template],[data-preset],[data-view-source],[data-chat-source],[data-del-source],[data-folder-edit],[data-folder-books]");
+  const t = e.target.closest("[data-action],[data-view],[data-go],[data-open],[data-toggle],[data-start-template],[data-edit-template],[data-del-template],[data-preset],[data-start-method],[data-view-source],[data-chat-source],[data-del-source],[data-folder-edit],[data-folder-books]");
   if (!t) return;
   const d = t.dataset;
 
@@ -1552,7 +1715,10 @@ document.addEventListener("click", async (e) => {
     renderSidebar();
   } else if (d.startTemplate) startTemplate(d.startTemplate);
   else if (d.editTemplate) openTemplateEditor(state.templates.find((x) => x.id === d.editTemplate));
-  else if (d.preset) openTemplateEditor(null, PRESETS[d.preset]);
+  else if (d.preset) {
+    const { key, ...m } = METHODS.find((x) => x.key === d.preset);
+    openTemplateEditor(null, { ...m, methodKey: key, sourceIds: [], folderId: null, instructions: "" });
+  } else if (d.startMethod) startMethod(d.startMethod);
   else if (d.delTemplate) {
     if (!confirm("למחוק את היומן המובנה? שיחות שכבר נוצרו ממנו יישמרו.")) return;
     await api(`/api/templates/${d.delTemplate}`, { method: "DELETE" });

@@ -147,6 +147,25 @@ function journalSystem(template) {
       ? "זוהי שיחת מעקב משימות. עזור/י למשתמש/ת לעבור על המשימות, להבין מה התקדם, מה תקוע ולמה, ולקבוע צעדים קטנים וברורים להמשך."
       : "זוהי כתיבת יומן מובנה. עזור/י למשתמש/ת לעבור על השאלות ולהעמיק בתשובות.";
   const questions = template.questions.map((q, i) => `${i + 1}. ${q}`).join("\n");
+  if (template.method) {
+    return `${BASE_SYSTEM}
+
+## יומן מובנה: "${template.name}"
+${template.method}
+
+השאלות המרכזיות (עוגנים לשלבי השיטה):
+${questions}
+
+איך לנהל את היומן:
+- פתח/י בברכה קצרה, משפט אחד על מה נעשה עכשיו, ואת השאלה הראשונה.
+- שאלה אחת בכל פעם. השאלות הן עוגנים, לא תסריט: התאם/י את הניסוח למה שהמשתמש/ת כבר סיפר/ה, ודלג/י על מה שכבר נענה.
+- אחרי כל תשובה: שיקוף קצר, ושאלת העמקה אחת אם יש שם משהו חשוב - ורק אז לשלב הבא. אם התשובה קצרה או כללית, עזור/י לדייק לפני שממשיכים.
+- היה/י גמיש/ה: אם המשתמש/ת מוצף/ת, האט/י; אם הוא/היא רוצה לדלג או לחזור לשלב קודם - זה בסדר.
+- השתמש/י במקורות ובזיכרון כשהם רלוונטיים לשיטה.
+- בסוף, תן/י סיכום קצר וחם לפי מה שהשיטה מגדירה.${
+      template.instructions ? `\n\nהנחיות נוספות מהמשתמש/ת:\n${template.instructions}` : ""
+    }`;
+  }
   return `${BASE_SYSTEM}
 
 ## מבנה השיחה: "${template.name}"
@@ -400,20 +419,36 @@ function apiErrorMessage(err) {
   return err?.message || "שגיאה לא צפויה";
 }
 
-async function oneShot({ system, content, effort = "medium" }) {
-  const stream = client().beta.messages.stream({
-    model: MODEL,
-    max_tokens: 64000,
-    betas: [FALLBACK_BETA],
-    fallbacks: "default",
-    thinking: { type: "adaptive" },
-    output_config: { effort },
-    system,
-    messages: [{ role: "user", content }],
-  });
-  const message = await stream.finalMessage();
-  if (message.stop_reason === "refusal") fail("הבקשה נדחתה על ידי המודל. נסו לנסח אחרת.");
-  return textOf(message);
+async function oneShot({ system, content, effort = "medium", tools, format }) {
+  const messages = [{ role: "user", content }];
+  let text = "";
+  // Server tools (web search) can pause a long turn; it is resumed by sending it back as is.
+  for (let i = 0; i < 4; i++) {
+    const stream = client().beta.messages.stream({
+      model: MODEL,
+      max_tokens: 64000,
+      betas: [FALLBACK_BETA],
+      fallbacks: "default",
+      thinking: { type: "adaptive" },
+      output_config: { effort, ...(format ? { format } : {}) },
+      ...(tools ? { tools } : {}),
+      system,
+      messages,
+    });
+    const message = await stream.finalMessage();
+    if (message.stop_reason === "refusal") fail("הבקשה נדחתה על ידי המודל. נסו לנסח אחרת.");
+    if (tools) {
+      // Only the answer written after the last search, not the notes between searches.
+      const last = message.content.findLastIndex((b) => b.type !== "text" && b.type !== "thinking");
+      const tail = textOf({ content: message.content.slice(last + 1) });
+      if (tail.trim()) text = tail;
+    } else {
+      text += textOf(message);
+    }
+    if (message.stop_reason !== "pause_turn") break;
+    messages.push({ role: "assistant", content: message.content });
+  }
+  return text;
 }
 
 // ---------- daily journal ----------
@@ -548,8 +583,14 @@ function cleanTemplate(body) {
     instructions: body.instructions?.trim() || "",
     folderId: body.folderId || null,
     icon: body.icon || (body.kind === "tasks" ? "✅" : "📔"),
+    method: body.method?.trim() || "",
+    methodKey: body.methodKey || null,
+    about: body.about?.trim() || "",
   };
 }
+
+const validSources = (ids) => [...new Set(ids || [])].filter((s) => find("sources", s));
+const folderSources = (fid) => (fid && find("folders", fid)?.sourceIds) || [];
 
 const routes = [
   ["GET", /^\/api\/state$/, () => ({
@@ -572,17 +613,24 @@ const routes = [
   // ----- daily journal: one conversation per day -----
   ["GET", /^\/api\/days\/(\d{4}-\d{2}-\d{2})$/, ([day]) => {
     const conv = dayConv(day);
-    return conv ? { id: conv.id, day, entry: conv.entry || "", messageCount: conv.messages.filter((m) => !m.hidden).length } : { day, entry: "", messageCount: 0 };
+    return conv
+      ? { id: conv.id, day, entry: conv.entry || "", folderId: conv.folderId || null, messageCount: conv.messages.filter((m) => !m.hidden).length }
+      : { day, entry: "", folderId: null, messageCount: 0 };
   }],
 
   ["PUT", /^\/api\/days\/(\d{4}-\d{2}-\d{2})$/, async ([day], body) => {
     const conv = dayConv(day) || newDayConv(day);
-    const entry = String(body.entry ?? "");
-    if (entry !== conv.entry) {
-      conv.entry = entry;
+    let changed = false;
+    if ("entry" in body && String(body.entry) !== conv.entry) {
+      conv.entry = String(body.entry);
       conv.updatedAt = now();
-      await save();
+      changed = true;
     }
+    if ("folderId" in body && (body.folderId || null) !== (conv.folderId || null)) {
+      conv.folderId = body.folderId && find("folders", body.folderId) ? body.folderId : null;
+      changed = true;
+    }
+    if (changed) await save();
     return { id: conv.id };
   }],
 
@@ -591,15 +639,26 @@ const routes = [
     const conv = dayConv(day) || newDayConv(day);
     const entry = (conv.entry || "").trim();
     const fresh = !conv.messages.length;
-    // The day's page can be written long before the talk: start the talk with today's memory.
-    if (fresh) conv.system = withMemory(dailySystem(day));
+    // The day's page can be written long before the talk: start the talk with today's memory
+    // and the sources of the folder the day belongs to.
+    if (fresh) {
+      conv.system = withMemory(dailySystem(day));
+      conv.sourceIds = validSources(folderSources(conv.folderId));
+    }
+    // Sources the folder gained since the talk started come along with the next message.
+    const added = fresh ? [] : validSources(folderSources(conv.folderId)).filter((s) => !conv.sourceIds.includes(s));
     if (fresh || (entry && entry !== conv.talkedEntry)) {
       const content = fresh
         ? entry
           ? `זה מה שכתבתי היום ביומן:\n\n${entry}`
           : "בוא/י נדבר על היום שלי."
         : `עדכנתי את היומן של היום. זה מה שכתוב בו עכשיו:\n\n${entry}`;
-      conv.messages.push({ role: "user", content, hidden: true, ts: now() });
+      const msg = { role: "user", content, hidden: true, ts: now() };
+      if (added.length) {
+        msg.addedSourceIds = added;
+        conv.sourceIds.push(...added);
+      }
+      conv.messages.push(msg);
       conv.talkedEntry = entry;
       conv.updatedAt = now();
       await save();
@@ -724,13 +783,14 @@ const routes = [
       await delFile(sid);
     }
     db.templates.forEach((t) => (t.sourceIds = t.sourceIds.filter((s) => s !== sid)));
+    db.folders.forEach((f) => f.sourceIds && (f.sourceIds = f.sourceIds.filter((s) => s !== sid)));
     await save();
     return { ok: true };
   }],
 
   ["POST", /^\/api\/folders$/, async (_, body) => {
     const name = body.name?.trim() || fail("חסר שם לתיקייה");
-    const folder = { id: id(), name, icon: body.icon || "📁", createdAt: now() };
+    const folder = { id: id(), name, icon: body.icon || "📁", sourceIds: validSources(body.sourceIds), createdAt: now() };
     db.folders.push(folder);
     await save();
     return folder;
@@ -740,6 +800,7 @@ const routes = [
     const folder = find("folders", fid) || fail("התיקייה לא נמצאה");
     if (body.name?.trim()) folder.name = body.name.trim();
     if (body.icon) folder.icon = body.icon;
+    if (body.sourceIds) folder.sourceIds = validSources(body.sourceIds);
     await save();
     return folder;
   }],
@@ -771,6 +832,50 @@ const routes = [
     return template;
   }],
 
+  // Builds a structured journal from a description, in the same shape as the method library.
+  ["POST", /^\/api\/templates\/generate$/, async (_, body) => {
+    const want = (body.description || "").trim() || fail("תארו איזה יומן אתם רוצים");
+    const raw = await oneShot({
+      system:
+        "את/ה פסיכולוג/ית קליני/ת שבונה יומנים מובנים לאפליקציית יומן בעברית. את/ה מכיר/ה היטב שיטות מבוססות (CBT, ACT, DBT, IFS, חמלה עצמית, פסיכולוגיה חיובית, כתיבה רגשית, עבודת צל, סטואה ועוד) ובונה יומן מדויק ומותאם לבקשה. כל הטקסט בעברית.",
+      content: `בנה/י יומן מובנה לפי הבקשה הזו:
+<בקשה>
+${want}
+</בקשה>
+
+החזר/י JSON בלבד עם השדות:
+- name: שם קצר ליומן.
+- icon: אימוג'י אחד.
+- kind: "journal", או "tasks" אם זה מעקב משימות/הרגלים.
+- about: משפט-שניים על מה היומן ועל איזו שיטה הוא מבוסס.
+- questions: 3-7 שאלות לפי סדר השלבים, כל אחת ברורה ופתוחה, בלשון פנייה ניטרלית (למשל "מרגיש/ה").
+- method: מדריך למלווה (כ-150-300 מילים): על איזו שיטה היומן מבוסס ומה העקרונות שלה, איך להוביל כל שלב, איך להתאים את השאלות לתשובות, למה לשים לב (עומס רגשי, בטיחות), ואיך לסכם בסוף.`,
+      format: {
+        type: "json_schema",
+        schema: {
+          type: "object",
+          properties: {
+            name: { type: "string" },
+            icon: { type: "string" },
+            kind: { type: "string", enum: ["journal", "tasks"] },
+            about: { type: "string" },
+            questions: { type: "array", items: { type: "string" } },
+            method: { type: "string" },
+          },
+          required: ["name", "icon", "kind", "about", "questions", "method"],
+          additionalProperties: false,
+        },
+      },
+    });
+    let t;
+    try {
+      t = JSON.parse(raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1));
+    } catch {
+      fail("לא הצלחתי לבנות את היומן. נסו לנסח את הבקשה אחרת.");
+    }
+    return { ...t, questions: (t.questions || []).filter(Boolean) };
+  }],
+
   ["DELETE", /^\/api\/templates\/([^/]+)$/, async ([tid]) => {
     db.templates = db.templates.filter((t) => t.id !== tid);
     await save();
@@ -779,12 +884,13 @@ const routes = [
 
   ["POST", /^\/api\/conversations$/, async (_, body) => {
     const template = body.templateId ? find("templates", body.templateId) : null;
-    const sourceIds = (body.sourceIds || template?.sourceIds || []).filter((s) => find("sources", s));
+    const folderId = body.folderId ?? template?.folderId ?? null;
+    const sourceIds = validSources(body.sourceIds || [...(template?.sourceIds || []), ...folderSources(folderId)]);
     const date = new Date().toLocaleDateString("he-IL");
     const conv = {
       id: id(),
       title: body.title?.trim() || (template ? `${template.name} · ${date}` : `שיחה חדשה · ${date}`),
-      folderId: body.folderId ?? template?.folderId ?? null,
+      folderId,
       sourceIds,
       templateId: template?.id || null,
       // Frozen at creation so later template edits don't rewrite this conversation's prompt.
@@ -856,19 +962,24 @@ ${transcript(conv)}
     if (conversationId) convs = [find("conversations", conversationId)].filter(Boolean);
     else if (folderId) convs = db.conversations.filter((c) => c.folderId === folderId);
     else convs = db.conversations;
-    convs = convs.filter((c) => c.messages.some((m) => m.role === "assistant"));
-    if (!convs.length) fail("אין עדיין שיחות להמליץ על פיהן");
+    convs = convs.filter((c) => c.messages.some((m) => m.role === "assistant") || (c.entry || "").trim());
+    if (!convs.length) fail("אין עדיין שיחות או דפי יומן להמליץ על פיהם");
 
-    // Use summaries where they exist; otherwise the (recent part of the) transcript.
+    // Use summaries where they exist; otherwise the (recent part of the) journal page and transcript.
     const material = convs
+      .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))
       .slice(-25)
-      .map((c) => `### ${c.title}\n${c.summary?.text || transcript(c).slice(-12000)}`)
+      .map((c) => {
+        const body = c.summary?.text || [c.entry?.trim() && `יומן:\n${c.entry.trim()}`, transcript(c)].filter(Boolean).join("\n\n");
+        return `### ${c.title}\n${body.slice(-12000)}`;
+      })
       .join("\n\n");
     const readSources = db.sources.map((s) => s.title).join(", ");
 
     const text = await oneShot({
       system:
-        "את/ה ספרן/ית ומלווה רגשי/ת שממליץ/ה על ספרים בעברית. המלץ/י רק על ספרים אמיתיים שאת/ה בטוח/ה בקיומם, עם שם המחבר/ת הנכון. כתוב/כתבי ב-Markdown פשוט.",
+        "את/ה ספרן/ית ומלווה רגשי/ת שממליץ/ה על ספרים בעברית. המלץ/י רק על ספרים אמיתיים שאת/ה בטוח/ה בקיומם, עם שם המחבר/ת הנכון. כתוב/כתבי ב-Markdown פשוט. קודם חפש/י, ורק אחרי כל החיפושים כתוב/כתבי את התשובה המלאה - בלי טקסט ביניים על החיפושים.",
+      tools: [{ type: "web_search_20260318", name: "web_search", max_uses: 10 }],
       content: `על סמך הנושאים שעלו בשיחות היומן הבאות, המלץ/י על 5-7 ספרים שיכולים לעזור ולהעמיק.
 
 לכל ספר:
@@ -876,6 +987,9 @@ ${transcript(conv)}
 - **למה זה מתאים:** קישור ישיר לנושא שעלה בשיחות.
 - **מה תקבלו ממנו:** משפט או שניים.
 - **זמין בעברית:** כן / לא / לא בטוח.
+- **PDF:** [PDF חינמי](הקישור) - רק אם מצאת עותק מלא שמופץ בחינם באופן חוקי; אחרת: "אין עותק חינמי חוקי".
+
+חיפוש PDF: לכל ספר, חפש/י ברשת עותק PDF מלא שמופץ בחינם באופן חוקי בלבד: ספרים בנחלת הכלל (Project Gutenberg, archive.org לספרים בנחלת הכלל, פרויקט בן-יהודה), גרסאות שהמחבר/ת או ההוצאה שחררו בחינם, ספרי גישה פתוחה (למשל OAPEN, DOAB, אתרי אוניברסיטאות). אסור לקשר לאתרי פיראטיות, לאתרי "הורדה חינם" של ספרים מוגנים, לספריות צל או לקבצים שהועלו בלי רשות. אם אין ודאות שהעותק חוקי - אל תקשר/י. מותר לקשר רק לכתובת שראית בתוצאות החיפוש, בלי להמציא כתובות.
 
 פתח/י בשורה אחת שמתארת את הנושאים המרכזיים שזיהית. אל תמליץ/י על ספרים שכבר נמצאים ברשימת המקורות: ${readSources || "(אין)"}.
 ${extra ? `\nבקשה נוספת מהמשתמש/ת: ${extra}` : ""}
@@ -885,6 +999,7 @@ ${material}
 </שיחות>`,
     });
     const rec = { text, createdAt: now() };
+    if (folderId && !conversationId) rec.folderId = folderId;
     if (conversationId) {
       find("conversations", conversationId).recommendations = rec;
       await save();
